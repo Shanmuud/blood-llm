@@ -4,8 +4,9 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Two AI stories, same words. One model has a single flipped bit. Your browser tab re-runs it and finds out.">
-<meta name="color-scheme" content="light dark">
+<meta name="description" content="X-ray a small language model in your own tab, flip a single bit in it, and watch the hashes find the word it changed.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#090909">
 <title>One Bit Liar</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="styles.css">
@@ -14,9 +15,44 @@
 <link rel="preload" href="data/recorded-demo.json" as="fetch" crossorigin>
 <script type="module" src="js/app.js"></script>
 </head>
-<body>
+<body data-tab="lab">
+<svg class="defs" aria-hidden="true" focusable="false" width="0" height="0">
+  <filter id="bs-stamp-ink" x="-10%" y="-20%" width="120%" height="140%">
+    <feTurbulence type="fractalNoise" baseFrequency="0.09 0.16" numOctaves="3" seed="7" result="ink"/>
+    <feDisplacementMap in="SourceGraphic" in2="ink" scale="5" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
+<header>
+  <p class="brand">
+    <svg class="drop" aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="24" height="24"><path d="M12 1.5C12 1.5 4.5 10.6 4.5 15.6a7.5 7.5 0 0 0 15 0C19.500 10.600 12 1.500 12 1.500Z"/></svg>
+    <span class="lockup">BLOOD // LLM</span>
+    <span class="badge stamp">ONE BIT LIAR</span>
+  </p>
+</header>
+<section class="strip" aria-label="Engine telemetry">
+  <dl>
+    <div><dt>engine</dt><dd>BLOOD v0.0.23 WASM</dd></div>
+    <div><dt>speed</dt><dd id="t-toks">— tok/s</dd></div>
+    <div><dt>latency</dt><dd><span id="t-ms">— ms/tok</span><canvas id="spark" width="96" height="20" aria-hidden="true"></canvas></dd></div>
+    <div><dt>size</dt><dd id="t-size">— KB gz</dd></div>
+    <div><dt>imports</dt><dd>0 imports</dd></div>
+    <div><dt>heap</dt><dd id="t-allocs">— heap allocs/tok</dd></div>
+    <div><dt>maths</dt><dd>0 FMAs</dd></div>
+    <div><dt>build</dt><dd id="t-engine">—</dd></div>
+  </dl>
+  <div class="controls">
+    <p id="label" class="chip">Recorded round</p>
+    <button id="simd" type="button" disabled>SIMD128</button>
+    <p id="simd-status"></p>
+  </div>
+</section>
+<nav class="tabs" aria-label="Workspace">
+  <button type="button" data-tab="lab" aria-current="page">X-Ray &amp; Tamper Lab</button>
+  <button type="button" data-tab="guess">Blind Guess</button>
+  <button type="button" data-tab="evals">Verified Evals</button>
+</nav>
 <main id="app">
-  <h1 id="headline" tabindex="-1">One of these AIs was tampered with. Tap the liar.</h1>
+  <h1 id="headline" tabindex="-1">X-ray every token. Flip one bit.</h1>
   <noscript><p>This page needs JavaScript: your browser tab does the checking itself.</p></noscript>
 </main>
 <p id="announce" class="sr-only" aria-live="polite"></p>

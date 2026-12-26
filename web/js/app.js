@@ -1,10 +1,18 @@
 // ONE BIT LIAR, the page (PLAN.md 5.5 and 7.3). Every node is built with createElement and filled as text.
 // Only a verdict with code 'tamper_detected' is ever worded or coloured as a lie.
-import { LIMITS, decodeFragment } from './receipt.js'
+// Three workspaces: the X-Ray & Tamper Lab (state 'play', the default), the blind guess, and the verified evals.
+import { LIMITS, decodeFragment, compactLinks, fromBase64url, hex } from './receipt.js'
 
 const LIVE = 'Re-run live in your tab ✓'
 const RECORDED = 'Recorded round'
+const LAB = 'X-ray every token. Flip one bit.'
 const QUESTION = 'One of these AIs was tampered with. Tap the liar.'
+const SEND = 'Send this to a friend. Can they tell?'
+const PRESETS = [['Story', 'Once upon a time'], ['Adventure', 'Tom went into the forest and'], ['Question', 'Lily asked her mom, "Why is the sky']]
+// gzip -9 of the committed engine files, in KB. tests/verify_ui.mjs measures them again.
+const GZIPPED_KB = { aedfe73d: '63.7', '025d550b': '63.4' }
+const SAME_BUILDS = 'Same final SHA-256 on both builds.'
+const OTHER_BUILDS = 'The two builds wrote different numbers here.'
 const OFF = "This browser can't run the live parts, so this round stays recorded."
 const NO_ROUND = "The recorded round didn't load."
 const TAPPABLE = 'Ready. Tap a word to change the story.'
@@ -75,8 +83,9 @@ function whereLine({ step, layer }, words, layers) {
 
 export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json', rng = globalThis.crypto } = {}) {
   const view = root.defaultView
-  const main = root.getElementById('app'), announcer = root.getElementById('announce')
-  const app = { state: 'guess', ready: null }
+  const byId = id => root.getElementById(id)
+  const main = byId('app'), announcer = byId('announce')
+  const app = { state: 'play', ready: null }
 
   // ---- DOM ---------------------------------------------------------------------------------------------------
   function el(tag, props = {}, ...children) {
@@ -141,6 +150,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (owned.size) cancel()
     const mine = ++turn, moving = painted && focus, take = moving && stillWaiting(main) // asked before the screen goes
     app.state = state
+    root.body.dataset.state = state
+    if (root.body.dataset.tab !== 'evals') setTab(state === 'guess' || state === 'reveal' ? 'guess' : 'lab')
     const heading = el('h1', { id: 'headline', tabindex: '-1' }, icon && el('span', { class: 'icon', 'aria-hidden': 'true', text: icon }), title)
     main.className = tone
     main.replaceChildren(heading, ...children.filter(Boolean))
@@ -166,7 +177,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const startEngine = () => started ??= (async () => {
     const Client = EngineClient ?? (await import('./worker-engine.js')).EngineClient
     engine = new Client()
-    engine.on('token', event => onToken?.(event))
+    engine.on('token', event => { sample(event.dtMs); onToken?.(event) })
     engine.on('progress', event => onProgress?.(event))
     manifest = await engine.manifest()
   })().catch(error => {
@@ -174,17 +185,20 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     throw error
   })
   const modelFor = id => manifest?.models.find(m => m.model_id === id)
+  let simdChoice = 'auto' // until the switch in the strip is pressed
   /** Call inside queue(). Loading replaces the model in use. */
   async function use(id) {
-    if (loaded?.model_id !== id) {
+    if (loaded?.model_id !== id || (simdChoice !== 'auto' && loaded.simd !== simdChoice)) {
       const before = loaded, born = cancels
       loaded = null
       try {
-        loaded = await engine.load(modelFor(id).key)
+        loaded = await engine.load(modelFor(id).key, { simd: simdChoice })
       } catch (error) {
         loaded = before // a cancelled or failed download keeps the old model
         throw error
       }
+      updateStrip()
+      markSaved()
       if (born !== cancels) throw Object.assign(new Error('cancelled'), { code: 'cancelled' })
     }
     if (!loaded.selftest_ok) throw Object.assign(new Error('self-test failed'), { code: 'selftest' })
@@ -232,6 +246,49 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     return queue(job).finally(() => owned.delete(mine))
   }
 
+  // ---- the telemetry strip: live numbers from the engine, and nothing it did not measure ------------------------
+  const recent = [] // milliseconds of the latest tokens, for the sparkline
+  function speed(tokPerSec) {
+    if (!tokPerSec) return // a coarse clock read nothing: keep the last number
+    const ms = 1000 / tokPerSec
+    byId('t-toks').textContent = `${Math.round(tokPerSec).toLocaleString('en-US')} tok/s`
+    byId('t-ms').textContent = `${ms.toFixed(ms < 10 ? 2 : 1)} ms/tok`
+  }
+  function sample(dtMs) {
+    if (dtMs === undefined) return
+    recent.push(dtMs)
+    if (recent.length > 96) recent.shift()
+    const sum = recent.reduce((a, b) => a + b, 0)
+    speed(sum && recent.length * 1000 / sum)
+    const canvas = byId('spark'), pen = canvas.getContext('2d'), top = Math.max(...recent) || 1
+    pen.clearRect(0, 0, canvas.width, canvas.height)
+    pen.strokeStyle = view.getComputedStyle(root.documentElement).getPropertyValue('--ink').trim()
+    pen.beginPath()
+    recent.forEach((ms, i) => pen.lineTo(canvas.width - recent.length + i + 0.5, canvas.height - 1.5 - ms / top * (canvas.height - 3)))
+    pen.stroke()
+  }
+  /** What one run measured. The allocations are per answer token, as the engine counted them. */
+  function record({ telemetry, receipt } = {}) {
+    if (!telemetry) return
+    speed(telemetry.tokPerSec)
+    const each = telemetry.allocsDelta / receipt.gen_ids.length
+    byId('t-allocs').textContent = `${Number(each.toFixed(2))} heap allocs/tok`
+  }
+  function updateStrip() {
+    const id = loaded?.engine_id ?? demo?.honest.engine_id
+    byId('t-engine').textContent = id ?? '—'
+    byId('t-size').textContent = `${GZIPPED_KB[id] ?? '—'} KB gz`
+    const simd = byId('simd')
+    if (loaded) simd.textContent = `SIMD128: ${loaded.simd ? 'ON' : 'OFF'}`
+    // A browser that was given the scalar build has no SIMD to switch to.
+    simd.disabled = !loaded?.selftest_ok || live.status !== 'ok' || (!loaded.simd && simdChoice === 'auto')
+  }
+  const saved = new Set() // keys of the models this browser already holds
+  async function markSaved() {
+    for (const model of manifest.models) if (await engine.isCached(model.key).catch(() => false)) saved.add(model.key)
+    for (const b of main.querySelectorAll('.models button')) b.toggleAttribute('data-cached', saved.has(b.dataset.key))
+  }
+
   // ---- the recorded round, and the takeover that re-runs it live ----------------------------------------------
   let demo = null, demoRequest = null
   const getDemo = () => demoRequest ??= fetch(new URL(demoUrl, root.baseURI)).then(async response => {
@@ -256,6 +313,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         })
         if (replay.receipt.final !== demo.honest.final) throw new Error('the live run differs from the recording')
         Object.assign(live, { status: 'ok', story: replay })
+        record(replay)
       } catch (error) {
         if (error?.code === 'cancelled') { live.run = null; return takeover() }
         // Without the recorded round nothing was learned about this browser: leave the takeover to be run again.
@@ -263,7 +321,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         if (!demo) live.run = null
       }
       // Only the label changes: nothing moves and nothing reloads.
-      const label = root.getElementById('label'), note = root.getElementById('live-note')
+      updateStrip()
+      const label = byId('label'), note = byId('live-note')
       if (label && live.status === 'ok') { label.textContent = LIVE; announce(LIVE) }
       if (note) note.hidden = live.status !== 'off'
     })()
@@ -277,24 +336,34 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       el('span', { class: 'card-name', text: side ? 'Story B' : 'Story A' }),
       story(demo.words, { tag: 'span' }))
     show('guess', QUESTION, [
-      el('p', { id: 'label', class: 'chip', text: live.status === 'ok' ? LIVE : RECORDED }),
       el('div', { class: 'cards' }, card(0), card(1)),
       el('p', { id: 'live-note', class: 'muted', hidden: live.status !== 'off', text: OFF }),
     ])
   }
 
   // ---- 2. reveal: the recorded binary search, probe by probe --------------------------------------------------
+  const wordNodes = (container, words) => [...container.querySelectorAll('[data-start]')].map(node => ({ node, ...words.find(w => w.start === Number(node.dataset.start)) }))
+  /** Lights the words one probe of the search covers. width: links per token. null clears the beam. */
+  function paintProbe(spans, probe, width) {
+    const step = link => Math.floor(link / width)
+    for (const { node, start, end } of spans) {
+      node.classList.remove('beam', 'beam-mid', 'dimmed')
+      if (!probe) continue
+      if (start <= step(probe.hi) && step(probe.lo) < end) node.classList.add('beam', ...(start <= step(probe.mid) && step(probe.mid) < end ? ['beam-mid'] : []))
+      else node.classList.add('dimmed')
+    }
+  }
   function revealScreen(picked) {
     const verdict = demo.verdict, accused = verdict.code === 'tamper_detected'
     const words = story(demo.words), result = el('div', { id: 'result' })
     const title = headlineFor(verdict, { words: demo.words, sameWords: true })
     const current = show('reveal', title, [panel("The tampered AI's story", words), result], { tone: accused ? 'lie' : '' })
-    const spans = [...words.querySelectorAll('[data-start]')].map(node => ({ node, ...demo.words.find(w => w.start === Number(node.dataset.start)) }))
+    const spans = wordNodes(words, demo.words)
     const width = demo.layers + 1 // links per step in the recorded trace
 
     function finish() {
+      paintProbe(spans, null)
       for (const { node, start, end } of spans) {
-        node.className = ''
         if (accused && start <= verdict.step && verdict.step < end) node.replaceChildren(el('mark', { text: node.textContent }))
       }
       const lines = [
@@ -309,11 +378,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     function beam(i) {
       if (!current()) return
       if (i === verdict.probes.length) return finish()
-      const { lo, hi, mid } = verdict.probes[i], step = link => Math.floor(link / width)
-      for (const { node, start, end } of spans) {
-        const inRange = start <= step(hi) && step(lo) < end
-        node.className = inRange ? (start <= step(mid) && step(mid) < end ? 'beam beam-mid' : 'beam') : 'dimmed'
-      }
+      paintProbe(spans, verdict.probes[i], width)
       view.setTimeout(beam, 250, i + 1)
     }
 
@@ -321,91 +386,172 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     else beam(0)
   }
 
-  // ---- 3. play: fork the honest story -------------------------------------------------------------------------
-  let play = null, draft = ''
+  // ---- 3. the lab: the story, its words, its hashes, and the fault injected into it ----------------------------
+  let play = null, draft = '', seedDraft = '', tempDraft = '0.8'
+  let picked = null // { which: 'story' | 'fork' | 'lie', step } shown in the hash matrix
 
-  function playScreen({ focus = true } = {}) {
-    if (!play && live.status === 'ok') {
-      const { text, seed, temp_centi, n_gen } = demo.recipe
-      play = { story: live.story, text, seed, temp_centi, n_gen, modelId: demo.model_id, fork: null }
-    }
-    if (!play) {
-      const current = show('play', 'Make your own', [
-        panel(null, story(demo.words)),
-        el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
-        live.status === 'off' && actions(button(TO_START, () => guessScreen())),
-      ], { focus })
-      if (live.status !== 'off') takeover().then(() => {
-        if (!current() || live.status === 'pending') return
-        redraw(() => playScreen({ focus: false }), headline, headline())
-        announce(live.status === 'ok' ? TAPPABLE : OFF)
-      })
-      return
-    }
-    // Each control that starts a model job has its status line beside it, where the visitor is looking.
-    const ownStatus = el('p', { id: 'own-status' }), modelStatus = el('p', { id: 'model-status' })
-    const promptLen = play.story.receipt.prompt_ids.length
+  const liveRound = () => {
+    const { text, seed, temp_centi, n_gen } = demo.recipe
+    return { story: live.story, text, seed, temp_centi, n_gen, modelId: demo.model_id, fork: null, flip: null }
+  }
+  const current = () => play && (play.fork ?? play.story)
 
-    const first = el('section', { class: 'panel' }, play.fork && el('h2', { text: 'First story' }))
-    first.append(tappable(play.story, first, null))
-    const timelines = el('div', { class: play.fork ? 'timelines two' : 'timelines' }, first)
-    if (play.fork) {
-      const second = el('section', { class: 'panel', id: 'fork' },
-        el('h2', { id: 'fork-title', class: 'fork-title', tabindex: '-1', text: '⑂ Your version' }),
-        el('p', { class: 'muted', text: 'New words are blue and underlined.' }))
-      second.append(tappable(play.fork, second, promptLen + play.fork.receipt.forks[0][0]))
-      timelines.append(second)
-    }
+  /** The hashes to show: the recording until the takeover, then the run that was asked for. */
+  function traceOf(which) {
+    if (!play) return { links: fromBase64url(demo.honest.links), layers: demo.layers, final: demo.honest.final, words: demo.words }
+    const lie = which === 'lie' && play.flip
+    const source = lie ? play.flip.source : which === 'fork' && play.fork ? play.fork : play.story
+    const { links, layers, final } = (lie ? play.flip.lied : source).receipt
+    return { links: compactLinks(links, layers, 1), layers, final, words: source.words, honest: lie && compactLinks(source.receipt.links, layers, 1) }
+  }
 
-    const input = el('input', { id: 'own-text', type: 'text', maxlength: 300, autocomplete: 'off', placeholder: 'Once upon a time', oninput: event => { draft = event.target.value } })
-    input.value = draft
+  /** L0 to L{n-1} and OUT for one token: the first 4 bytes of each SHA-256. probe: the link the search is reading. */
+  function renderMatrix(probe) {
+    const box = byId('matrix')
+    if (!box) return
+    const trace = traceOf(picked?.which ?? (play?.fork ? 'fork' : 'story')), width = trace.layers + 1, steps = trace.links.length / 4 / width
+    const step = Math.min(probe === undefined ? picked?.step ?? steps - 1 : Math.floor(probe / width), steps - 1)
+    const flip = picked?.which === 'lie' && play?.flip?.done ? play.flip : null
+    const stamped = flip && flip.verdict.code === 'tamper_detected' && flip.verdict.step === step ? flip.verdict.layer : null
+    const at = (links, k) => hex(links.subarray((step * width + k) * 4, (step * width + k + 1) * 4))
+    const cells = Array.from({ length: width }, (_, k) => el('div', { class: `cell${k === stamped ? ' stamp' : ''}${probe !== undefined && k === probe % width ? ' beam-mid' : ''}` },
+      el('dt', { text: k === trace.layers ? 'OUT' : `L${k}` }),
+      el('dd', { text: at(trace.links, k) }, k === stamped && trace.honest && at(trace.honest, k) !== at(trace.links, k) && el('small', { text: `was ${at(trace.honest, k)}` }))))
+    const word = wordAt(trace.words, step)
+    box.replaceChildren(
+      el('h2', { text: 'Layer SHA-256' }),
+      el('p', { class: 'muted', text: `Token ${step + 1} of ${steps}${word ? `: '${word}'` : ''}${trace.honest ? ' · flipped run' : ''}` }),
+      el('dl', { class: 'hashes' }, ...cells),
+      el('p', { class: 'muted', text: 'FINAL SHA-256' }),
+      el('code', { class: 'final', text: trace.final }),
+    )
+  }
+
+  function pick(which, step, node) {
+    for (const other of main.querySelectorAll('.word[data-picked]')) delete other.dataset.picked
+    node.dataset.picked = ''
+    picked = { which, step }
+    renderMatrix()
+  }
+
+  /** Drops the screen's running job before a new one: its lines are cleared and its result will be ignored. */
+  function supersede() {
+    requests++
+    writing = false
+    onProgress = null
+    onToken = null
+    if (owned.size) cancel()
+    for (const line of [...main.querySelectorAll('#own-status, #model-status, #flip-status, #dare-status, #stream'), byId('simd-status')]) line.replaceChildren()
+    for (const b of main.querySelectorAll('.pair button')) b.disabled = false
+    byId('matrix')?.classList.remove('pulsing')
+  }
+  /** Returns a test for "is this still the job the visitor is waiting for, on this screen?". */
+  const latestJob = () => {
+    const mine = turn, request = requests
+    return () => request === requests && mine === turn
+  }
+
+  function promptPanel(off) {
+    if (off) return el('section', { class: 'panel' }, el('p', { class: 'muted', text: OFF }), actions(button(TO_START, () => guessScreen())))
+    const waiting = !play
+    const field = (id, value, keep, props) => {
+      const input = el('input', { id, type: 'text', autocomplete: 'off', disabled: waiting, oninput: event => keep(event.target.value), ...props })
+      input.value = value
+      return input
+    }
+    const ownStatus = el('p', { id: 'own-status' }, waiting && el('span', { class: 'muted', text: STARTING }))
+    const input = field('own-text', draft, value => { draft = value }, { maxlength: 300, placeholder: 'Once upon a time' })
+    const run = (text, origin) => newStory(text, play.modelId, ownStatus, origin)
     const form = el('form', { class: 'own', onsubmit: event => {
       event.preventDefault()
-      if (input.value.trim()) newStory(input.value, play.modelId, ownStatus, event.submitter)
-    } }, input, el('button', { type: 'submit', text: 'Start' }))
+      run(input.value.trim() ? input.value : 'Once upon a time', event.submitter) // an empty box runs its placeholder
+    } }, el('label', { for: 'own-text', text: 'Your prompt' }), input, el('button', { type: 'submit', class: 'primary', disabled: waiting, text: 'Run' }))
+    const presets = el('div', { class: 'presets' }, ...PRESETS.map(([name, text]) => el('button', { type: 'button', disabled: waiting, text: name,
+      onclick: event => { draft = input.value = text; run(text, event.currentTarget) } })))
+    const knobs = el('div', { class: 'knobs' },
+      el('div', {}, el('label', { for: 'seed', text: 'Seed' }), field('seed', seedDraft, value => { seedDraft = value }, { inputmode: 'numeric', placeholder: 'random' })),
+      el('div', {}, el('label', { for: 'temp', text: 'Temperature' }), field('temp', tempDraft, value => { tempDraft = value }, { inputmode: 'decimal', placeholder: '0.8' })))
+    return el('section', { class: 'panel' }, form, presets, knobs, ownStatus, el('p', { id: 'stream' }))
+  }
 
+  function modelRow() {
+    const status = el('p', { id: 'model-status' })
     const models = actions(...manifest.models.map(model => el('button', {
-      type: 'button', 'data-key': model.key, 'aria-pressed': String(model.model_id === play.modelId),
+      type: 'button', 'data-key': model.key, 'data-cached': saved.has(model.key), disabled: !play, 'aria-pressed': String(model.model_id === (play?.modelId ?? demo.model_id)),
       text: `${model.label} · ${megabytes(model.bytes)}`,
       onclick: event => {
-        if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, modelStatus, event.currentTarget, true)
+        if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, status, event.currentTarget, true)
         else if (writing) { // back to the model in use: drop the one on its way
           if (root.activeElement === root.body) event.currentTarget.focus() // WebKit
-          requests++
-          writing = false
-          onProgress = null
-          cancel()
-          ownStatus.replaceChildren()
-          modelStatus.replaceChildren()
+          supersede()
           announce('Cancelled.')
         }
       },
     })))
     models.classList.add('models')
+    return [models, status]
+  }
 
-    show('play', 'Make your own', [
-      el('p', { class: 'muted', text: 'Tap a word and pick another. The story grows again from there.' }),
-      timelines,
-      actions(button('Dare a friend', () => dareScreen(play.fork ?? play.story), 'primary')),
-      el('label', { for: 'own-text', text: 'Start your own story' }),
-      form,
-      ownStatus,
-      el('h2', { text: 'Model' }),
-      models,
-      modelStatus,
-    ], { focus })
+  function playScreen({ focus = true, defer = false } = {}) {
+    if (!play && live.status === 'ok') play = liveRound()
+    const off = !play && live.status === 'off'
+    const recorded = { words: demo.words, receipt: { prompt_ids: demo.recipe.prompt_ids } }
+
+    const first = el('section', { class: 'panel', id: 'first' }, el('h2', { text: play?.fork ? 'First story' : 'Story' }))
+    first.append(tappable(play?.story ?? recorded, first, null, 'story'))
+    const timelines = el('div', { class: 'timelines' }, first)
+    if (play?.fork) {
+      const second = el('section', { class: 'panel', id: 'fork' },
+        el('h2', { id: 'fork-title', class: 'fork-title', tabindex: '-1', text: '⑂ Your version' }),
+        el('p', { class: 'muted', text: 'New words are blue and underlined.' }))
+      second.append(tappable(play.fork, second, play.story.receipt.prompt_ids.length + play.fork.receipt.forks[0][0], 'fork'))
+      timelines.append(second)
+    }
+    const left = el('div', { class: 'col' }, promptPanel(off), !off && manifest && el('div', {}, ...modelRow()), timelines,
+      play && el('p', { class: 'muted', text: 'Tap a word to see what else the model weighed, then fork the story there.' }))
+
+    const flipResult = el('div', { id: 'flip-result' })
+    const right = el('div', { class: 'col' },
+      el('section', { class: 'panel', id: 'matrix', 'aria-label': 'Layer hashes' }),
+      !off && el('section', { class: 'panel' },
+        el('h2', { text: '1-bit fault lab' }),
+        el('p', { class: 'muted', text: 'Flip one bit of one weight. Your tab re-runs the story and searches the hashes for it.' }),
+        el('div', { class: 'actions' }, el('button', { type: 'button', id: 'flip', class: 'primary', disabled: !play, text: 'Inject 1-bit weight flip', onclick: event => flip(event.currentTarget) })),
+        el('p', { id: 'flip-status' }),
+        flipResult),
+      !off && el('section', { class: 'panel', id: 'dare' }, el('h2', { text: 'Dare a friend' }), el('p', { class: 'muted', text: SEND }), ...darePanel(current())),
+    )
+
+    const shown = show('play', LAB, [el('div', { class: 'workbench' }, left, right)], { focus })
+    renderMatrix()
+    if (play?.flip?.done) fillFlip(play.flip, flipResult)
+    if (!play && !off) {
+      const begin = defer ? new Promise(ok => view.requestAnimationFrame(() => view.setTimeout(ok))).then(takeover) : takeover()
+      begin.then(() => {
+        if (!shown() || play || live.status === 'pending') return
+        const redrawn = () => playScreen({ focus: false })
+        if (root.activeElement === root.body) redrawn() // nothing to keep, and nothing to take
+        else redraw(redrawn, headline, headline())
+        if (focus) announce(live.status === 'ok' ? TAPPABLE : OFF)
+      })
+    }
   }
 
   /** The story with every answer word as a button. forkAt: where this version left the first one, or null. */
-  function tappable(source, section, forkAt) {
-    const promptLen = source.receipt.prompt_ids.length
+  function tappable(source, section, forkAt, which) {
+    const promptLen = source.receipt.prompt_ids.length, flipped = play?.flip?.done && play.flip.source === source && play.flip.verdict.code === 'tamper_detected' ? play.flip.verdict.step : null
     return story(source.words, {
       cls: 'story tappable',
       render: (word, body) => {
         const tone = forkAt === null ? '' : word.start < forkAt ? 'shared' : word.start === forkAt ? 'new first-new' : 'new'
         if (word.start < promptLen) return el('span', { 'data-start': word.start, class: tone, text: body })
-        return el('button', { type: 'button', class: `word ${tone}`.trim(), 'data-start': word.start, 'aria-expanded': 'false', text: body,
-          onclick: event => openChoices(source, word, event.currentTarget, section) })
+        const stamp = flipped !== null && word.start <= flipped && flipped < word.end ? 'stamp' : ''
+        return el('button', { type: 'button', class: ['word', tone, stamp].filter(Boolean).join(' '), 'data-start': word.start, 'aria-expanded': play ? 'false' : undefined, text: body,
+          'data-picked': picked?.which === which && picked.step === word.start,
+          onclick: event => {
+            pick(which, word.start, event.currentTarget)
+            if (play) openChoices(source, word, event.currentTarget, section)
+          } })
       },
     })
   }
@@ -439,7 +585,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       done.focus()
       return
     }
-    if (owned.size) cancel() // a version still growing is dropped for this newer tap
+    if (owned.size) supersede() // a version still growing is dropped for this newer tap
     // A link with more swaps than this would not open, so the next one is not offered.
     if (source.receipt.forks.filter(([at]) => at < position).length >= LIMITS.forks) {
       const done = button('Close', close)
@@ -470,8 +616,9 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       progress.finished()
     }
     if (stale()) return
-    const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box, close) },
-      el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) })))
+    const options = choices.slice(0, 8).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box, close) },
+      el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) }),
+      el('progress', { max: 1, value: choice.p, 'aria-hidden': 'true' })))
     const intro = options.length ? `Instead of '${name}':` : 'No other word fits here. Try another one.'
     const shut = button('Close', close)
     settle(box, [el('p', { text: intro }), actions(...options, shut)], options[0] ?? shut)
@@ -493,6 +640,9 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       const next = await task(() => withModel(id, () => engine.story({ text, seed, temp_centi, n_gen, forks })))
       if (mine !== turn || !box.isConnected) return
       play.fork = next
+      play.flip = null
+      picked = { which: 'fork', step: source.receipt.prompt_ids.length + position }
+      record(next)
       redraw(() => playScreen({ focus: false }), () => root.getElementById('fork-title'), box)
       announce(`Your version is ready. It now says: ${textOf(next.words)}`)
     } catch (error) {
@@ -510,16 +660,17 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   /** A new story from typed text, on this model or another. sized: the control pressed already stated the model's size. */
   async function newStory(text, modelId, status, origin, sized = false) {
     const pressed = status.contains(root.activeElement) // the size button, about to be replaced
-    if (owned.size) cancel() // only the latest request may win: a story or a fork still on its way is dropped
     closeChoices(origin)
+    supersede() // only the latest request may win: a story or a fork still on its way is dropped
     // WebKit drops focus to the body when a button is pressed: put it on the control that was used.
     if (root.activeElement === root.body) origin?.focus()
     writing = true
-    const request = ++requests, mine = turn
-    const latest = () => request === requests && mine === turn
+    const request = requests, latest = latestJob()
     const model = modelFor(modelId)
-    const seed = rng.getRandomValues(new Uint32Array(1))[0]
-    for (const line of main.querySelectorAll('#own-status, #model-status')) line.replaceChildren()
+    const typed = Number.parseInt(seedDraft, 10), seed = Number.isInteger(typed) ? typed >>> 0 : rng.getRandomValues(new Uint32Array(1))[0]
+    const warmth = Number.parseFloat(tempDraft), temp_centi = Number.isFinite(warmth) ? Math.min(Math.max(Math.round(warmth * 100), 0), 1000) : 80
+    const stream = byId('stream')
+    const write = ({ job, text }) => { if (job === 'story') { stream.append(text); byId('matrix')?.classList.add('pulsing') } }
     let progress
     try {
       if (!sized && await absent(model)) {
@@ -533,21 +684,178 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       if (pressed) stop.focus()
       status.scrollIntoView({ block: 'nearest' })
       announce(progress.note.textContent)
-      const next = await task(() => withModel(modelId, () => engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })))
+      const next = await task(() => withModel(modelId, () => {
+        onToken = write // only once it is this story's turn: an earlier job's words are not its own
+        return engine.story({ text, seed, temp_centi, n_gen: model.story_tokens, forks: [] })
+      }))
       if (!latest()) return
-      play = { story: next, text, seed, temp_centi: 80, n_gen: model.story_tokens, modelId, fork: null }
+      play = { story: next, text, seed, temp_centi, n_gen: model.story_tokens, modelId, fork: null, flip: null }
+      picked = null
+      record(next)
       redraw(() => playScreen({ focus: false }), headline, status, origin)
       announce(`New story: ${textOf(next.words)}`)
     } catch (error) {
       if (!latest()) return
       const held = status.contains(root.activeElement) || root.activeElement === root.body
+      stream.replaceChildren()
+      byId('matrix')?.classList.remove('pulsing')
       status.textContent = problem(error)
       status.scrollIntoView({ block: 'nearest' })
       announce(problem(error))
       if (held) origin?.focus()
     } finally {
       if (request === requests) writing = false
+      if (onToken === write) onToken = null
       progress?.finished()
+    }
+  }
+
+  // ---- the 1-bit fault lab: a real flip, a real link, a real check --------------------------------------------
+  async function flip(origin, sized = false) {
+    const source = current(), id = source.receipt.model_id
+    closeChoices(origin)
+    supersede()
+    play.flip = null
+    if (picked?.which === 'lie') picked = null
+    for (const node of main.querySelectorAll('.story .stamp')) node.classList.remove('stamp')
+    const status = byId('flip-status'), result = byId('flip-result'), latest = latestJob()
+    result.replaceChildren()
+    result.className = ''
+    renderMatrix()
+    if (!sized && await absent(modelFor(id))) {
+      if (latest()) needsClick(status, id, () => flip(origin, true), origin)
+      return
+    }
+    if (!latest()) return
+    const stop = button('Cancel', cancel), progress = progressNote(id, 'Flipping one bit and re-running…')
+    let tokens = 0
+    const count = () => { progress.note.textContent = `Re-running in your tab… ${++tokens} tokens` }
+    settle(status, [progress.note, ' ', stop], stop, origin)
+    announce(progress.note.textContent)
+    try {
+      const { made, judged } = await task(() => withModel(id, async () => {
+        onToken = count
+        const made = await engine.lie(source)
+        const { fragment } = await engine.link(made.story)
+        return { made, judged: await engine.check(fragment) }
+      }))
+      if (!latest()) return
+      play.flip = { ...judged, source, spec: made.tamper_spec, lied: made.story, done: false }
+      record(made.story)
+      const waiting = stillWaiting(status, origin)
+      status.replaceChildren()
+      const title = el('h3', { id: 'flip-title', tabindex: '-1', text: 'Searching the hashes…' })
+      result.replaceChildren(title)
+      if (waiting) title.focus()
+      search(play.flip, result)
+    } catch (error) {
+      if (!latest()) return
+      const waiting = stillWaiting(status, origin)
+      status.textContent = problem(error)
+      announce(problem(error))
+      if (waiting) origin.focus()
+    } finally {
+      if (onToken === count) onToken = null
+      progress.finished()
+    }
+  }
+
+  /** Plays the check's own probes over the words and the hashes, then stamps what it found. */
+  function search(found, result) {
+    const { verdict, link, source } = found, width = link?.detail ? link.layers + 1 : 1
+    const spans = wordNodes(main.querySelector(source === play.fork ? '#fork .story' : '#first .story'), source.words)
+    const still = () => play?.flip === found && result.isConnected
+    function finish() {
+      found.done = true
+      paintProbe(spans, null)
+      if (verdict.code === 'tamper_detected') {
+        for (const { node, start, end } of spans) if (start <= verdict.step && verdict.step < end) node.classList.add('stamp')
+      }
+      picked = { which: 'lie', step: verdict.step ?? undefined }
+      renderMatrix()
+      announce(fillFlip(found, result))
+    }
+    function beam(i) {
+      if (!still()) return
+      if (i === verdict.probes.length) return finish()
+      paintProbe(spans, verdict.probes[i], width)
+      picked = { which: 'lie' }
+      renderMatrix(link.detail ? verdict.probes[i].mid : verdict.probes[i].mid * (found.lied.receipt.layers + 1) + found.lied.receipt.layers)
+      view.setTimeout(beam, 250, i + 1)
+    }
+    if (verdict.code !== 'tamper_detected' || !verdict.probes.length || view.matchMedia('(prefers-reduced-motion: reduce)').matches) finish()
+    else beam(0)
+  }
+
+  /** Writes a finished search into its box, keeping the headline node (focus may be on it). Returns what was said. */
+  function fillFlip({ verdict, claimed, honest, spec, lied, source }, result) {
+    const accused = verdict.code === 'tamper_detected', { layers } = lied.receipt
+    const sameWords = !!claimed && !!honest && textOf(claimed.words) === textOf(honest.words)
+    const title = headlineFor(verdict, { words: claimed?.words ?? source.words, sameWords })
+    const lines = []
+    if (accused) {
+      lines.push(whereLine(verdict, claimed?.words ?? source.words, layers))
+      if (verdict.comparisons) lines.push(`Found in ${verdict.comparisons} comparisons.`)
+    } else lines.push(verdict.code === 'verified' ? 'Every number matched.' : 'No word or layer is marked.')
+    const heading = result.querySelector('#flip-title') ?? el('h3', { id: 'flip-title', tabindex: '-1' })
+    heading.replaceChildren(el('span', { class: 'icon', 'aria-hidden': 'true', text: accused ? '✕' : verdict.code === 'verified' ? '✓' : '?' }), title)
+    result.className = accused ? 'lie' : ''
+    // The headline is never taken out of the page: whoever is on it stays on it.
+    if (heading.parentNode !== result) result.replaceChildren(heading)
+    while (heading.nextSibling) heading.nextSibling.remove()
+    result.append(...lines.map(text => el('p', { text })),
+      el('p', { class: 'coords', text: `Flipped: tensor ${spec.tensor}, L${spec.layer} (layer ${spec.layer + 1} of ${layers}), byte ${spec.at}, XOR mask 0x${spec.flip.toString(16).padStart(2, '0')}` }))
+    return [title, ...lines].join(' ')
+  }
+
+  // ---- the SIMD switch: the other build, the same prompt, and the same bits -----------------------------------
+  async function switchBuild(sized = false) {
+    if (!loaded) return // a load is already on its way
+    const control = byId('simd'), status = byId('simd-status'), model = modelFor(loaded.model_id), want = !loaded.simd
+    closeChoices(control)
+    supersede()
+    let latest = latestJob()
+    // The switch loads this model again, so without a saved copy it is a download and needs the click that says so.
+    if (!sized && model.model_id !== 1 && !(await engine.isCached(model.key))) {
+      if (latest()) needsClick(status, model.model_id, () => switchBuild(true), control)
+      return
+    }
+    if (!latest() || !loaded) return
+    const source = app.state === 'play' && current()?.receipt.model_id === model.model_id ? current() : null
+    const before = simdChoice
+    simdChoice = want
+    const stop = button('Cancel', cancel), progress = progressNote(model.model_id, 'Switching the engine build…')
+    settle(status, [progress.note, ' ', stop], stop, control)
+    announce(progress.note.textContent)
+    try {
+      const { text, seed, temp_centi, n_gen } = play ?? {}
+      const next = await task(() => withModel(model.model_id, () => source && engine.story({ text, seed, temp_centi, n_gen, forks: source.receipt.forks })))
+      if (!latest()) return
+      let line = `Switched to the ${want ? 'SIMD128' : 'scalar'} build.`
+      const waiting = stillWaiting(status, control)
+      if (next) {
+        line = next.receipt.final === source.receipt.final ? SAME_BUILDS : OTHER_BUILDS
+        if (source === play.fork) play.fork = next
+        else play.story = next
+        play.flip = null
+        picked = null
+      }
+      updateStrip()
+      status.textContent = line === SAME_BUILDS ? `✓ ${line}` : line
+      if (next) redraw(() => playScreen({ focus: false }), () => control, status, control)
+      record(next || undefined)
+      if (waiting) control.focus()
+      announce(line)
+    } catch (error) {
+      simdChoice = before
+      if (!latest()) return
+      const waiting = stillWaiting(status, control)
+      updateStrip()
+      status.textContent = problem(error)
+      announce(problem(error))
+      if (waiting) control.focus()
+    } finally {
+      progress.finished()
     }
   }
 
@@ -556,56 +864,66 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const onStart = () => root.activeElement?.textContent === TO_START
   const wayBack = toStart => demo && actions(toStart ? button(TO_START, () => guessScreen()) : button('Back to the story', () => playScreen()))
 
+  /** The two ways to send a story. Both choices show the same progress, the same preview and the same kind of link. */
+  function darePanel(source) {
+    const status = el('p', { id: 'dare-status' }), box = el('div', { id: 'link-box' })
+    const choice = hide => el('button', { type: 'button', disabled: !source, text: hide ? 'Hide one lie' : 'Send it honest',
+      onclick: event => makeLink(source, hide, status, box, event.currentTarget) })
+    return [el('div', { class: 'pair' }, choice(false), choice(true)), status, box]
+  }
+
   function dareScreen(source, { focus = true, toStart = false } = {}) {
-    const title = 'Send this to a friend. Can they tell?'
     if (!source) {
       const lost = live.status === 'lost' && !demo
-      const current = show('dare', title, [
+      const shown = show('dare', SEND, [
         el('p', { class: 'muted', text: lost ? NO_ROUND : live.status === 'off' ? OFF : STARTING }),
         lost && actions(button('Try again', () => { takeover(); dareScreen() }, 'primary')),
         demo && actions(button(TO_START, () => guessScreen())),
       ], { focus })
       if (!lost && live.status !== 'off') takeover().then(() => {
-        if (!current() || live.status === 'pending') return
+        if (!shown() || live.status === 'pending') return
         const toStart = onStart()
         redraw(() => dareScreen(live.story, { focus: false, toStart }), headline, headline())
         announce(live.story ? SENDABLE : live.status === 'lost' ? NO_ROUND : OFF)
       })
       return
     }
-    const status = el('p', { id: 'dare-status' })
-    const choice = hide => button(hide ? 'Hide one lie' : 'Send it honest', event => makeLink(source, hide, status, event.currentTarget))
-    const honest = choice(false), lie = choice(true)
-    show('dare', title, [
-      panel(null, story(source.words)),
-      el('div', { class: 'pair' }, honest, lie),
-      status,
+    show('dare', SEND, [
+      panel('What your friend will read', story(source.words)),
+      el('section', { class: 'panel', id: 'dare' }, ...darePanel(source)),
       wayBack(toStart),
     ], { focus })
   }
 
-  /** Both choices show the same progress, the same preview and the same kind of link. */
-  async function makeLink(source, hide, status, origin, sized = false) {
-    const mine = turn, id = source.receipt.model_id
+  async function makeLink(source, hide, status, box, origin, sized = false) {
+    closeChoices(origin)
+    supersede()
+    box.replaceChildren()
+    const id = source.receipt.model_id, latest = latestJob()
     const choices = main.querySelectorAll('.pair button')
     for (const b of choices) b.disabled = true
     if (!sized && await absent(modelFor(id))) {
-      if (mine !== turn) return
+      if (!latest()) return
       for (const b of choices) b.disabled = false
-      needsClick(status, id, () => makeLink(source, hide, status, origin, true), origin)
+      needsClick(status, id, () => makeLink(source, hide, status, box, origin, true), origin)
       return
     }
-    if (mine !== turn) return
+    if (!latest()) return
     const stop = button('Cancel', cancel), progress = progressNote(id, 'Making your link…')
     settle(status, [progress.note, ' ', stop], stop, origin)
     announce(progress.note.textContent)
     try {
       const { fragment } = await task(() => withModel(id, async () => engine.link(hide ? (await engine.lie(source)).story : source)))
-      if (mine !== turn) return
-      const toStart = onStart()
-      redraw(() => linkScreen(source, fragment, { focus: false, toStart }), headline, status, origin)
+      if (!latest()) return
+      const waiting = stillWaiting(status, origin, box)
+      for (const b of choices) b.disabled = false
+      status.replaceChildren()
+      const title = el('h3', { id: 'link-ready', tabindex: '-1', text: 'Your link is ready' })
+      box.replaceChildren(title, ...linkView(fragment))
+      if (waiting) title.focus()
+      announce(title.textContent)
     } catch (error) {
-      if (mine !== turn) return
+      if (!latest()) return
       for (const b of choices) b.disabled = false
       const waiting = stillWaiting(status, origin)
       status.textContent = problem(error)
@@ -616,22 +934,14 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
   }
 
-  function linkScreen(source, fragment, { focus, toStart }) {
-    const url = new URL(fragment, view.location.href).href, status = el('p', { id: 'dare-status' })
+  function linkView(fragment) {
+    const url = new URL(fragment, view.location.href).href, status = el('p', { id: 'copy-status' })
     const box = el('textarea', { id: 'link', readonly: true, rows: 3 })
     box.value = url
     const say = text => { status.textContent = text; announce(text) }
     const copy = () => view.navigator.clipboard.writeText(url).then(() => say('Link copied.'), () => { box.select(); say('The link is selected. Copy it from the box.') })
     const share = () => view.navigator.share({ title: 'Can you tell?', text: 'Is this AI honest?', url }).catch(() => {})
-    show('dare', 'Your link is ready', [
-      panel('What your friend will read', story(source.words)),
-      el('label', { for: 'link', text: 'Your link' }),
-      box,
-      actions(button('Copy link', copy, 'primary'), view.navigator.share && button('Share…', share)),
-      status,
-      wayBack(toStart),
-    ], { focus })
-    announce('Your link is ready')
+    return [el('label', { for: 'link', text: 'Your link' }), box, actions(button('Copy link', copy, 'primary'), view.navigator.share && button('Share…', share)), status]
   }
 
   // ---- landing, checking, verdict ------------------------------------------------------------------------------
@@ -639,6 +949,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
 
   async function openLink(hash) {
     let link = null
+    leaveEvals()
     try { link = decodeFragment(hash) } catch { /* check() turns a damaged or newer link into its verdict */ }
     getDemo().catch(() => {})
     const current = show('checking', 'Reading the link…', [])
@@ -766,33 +1077,80 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const isLink = hash => /^#[fr]=/.test(hash)
   view.addEventListener('hashchange', () => { if (isLink(view.location.hash)) openLink(view.location.hash) })
 
+  // ---- the three tabs -----------------------------------------------------------------------------------------
+  const tabs = [...root.querySelectorAll('nav.tabs button')], drawer = byId('receipts-drawer')
+  function setTab(name) {
+    root.body.dataset.tab = name
+    for (const t of tabs) {
+      if (t.dataset.tab === name) t.setAttribute('aria-current', 'page')
+      else t.removeAttribute('aria-current')
+    }
+  }
+  function leaveEvals() {
+    if (root.body.dataset.tab !== 'evals') return
+    main.hidden = false
+    drawer.open = false // closing it cancels a running re-run
+    setTab(app.state === 'guess' || app.state === 'reveal' ? 'guess' : 'lab')
+  }
+  async function openTab(name) {
+    if (name === 'evals') {
+      if (owned.size) supersede() // leaving a screen cancels its job
+      setTab('evals')
+      main.hidden = true
+      if (await loadEvals() && root.body.dataset.tab === 'evals') {
+        drawer.open = true
+        drawer.querySelector('summary').focus()
+      }
+      return
+    }
+    leaveEvals()
+    const on = app.state === 'guess' || app.state === 'reveal' ? 'guess' : app.state === 'play' ? 'lab' : null
+    if (name === on) return
+    if (!demo) openRound()
+    else if (name === 'guess') {
+      // Focus goes to the question, and the question to the top: it and both cards need the whole screen.
+      root.activeElement?.blur()
+      guessScreen()
+      main.scrollIntoView({ block: 'start' })
+    } else playScreen()
+  }
+  for (const t of tabs) t.addEventListener('click', () => openTab(t.dataset.tab))
+  byId('simd').addEventListener('click', () => switchBuild())
+
   const openRound = () => {
     const mine = turn // a link opened while the round was on its way keeps the screen
     return getDemo().then(() => {
       if (mine !== turn) return
-      guessScreen()
-      // After the first paint, so the cards can be tapped before any engine work starts.
-      view.requestAnimationFrame(() => view.setTimeout(takeover))
+      updateStrip()
+      // The takeover starts after the first paint, so the recorded words can be tapped before any engine work.
+      playScreen({ focus: false, defer: true })
     }, () => {
       if (mine !== turn) return
-      show('guess', QUESTION, [el('p', { text: NO_ROUND }), actions(button('Try again', openRound, 'primary'))])
+      show('play', LAB, [el('p', { text: NO_ROUND }), actions(button('Try again', openRound, 'primary'))])
       announce(NO_ROUND)
     })
   }
   app.ready = isLink(view.location.hash) ? openLink(view.location.hash) : openRound()
 
   // Ticket 4's drawer (PLAN.md 5.5): shown only when its module is there.
-  const drawer = root.getElementById('receipts-drawer')
-  const whenIdle = view.requestIdleCallback?.bind(view) ?? (task => view.setTimeout(task, 200))
-  whenIdle(() => import('./evals.js').then(evals => {
-    let mounted = false
-    drawer.hidden = false
-    drawer.addEventListener('toggle', () => {
-      if (!drawer.open || mounted) return
-      mounted = true
-      evals.mountEvals(root.getElementById('receipts'))
+  let evalsReady = null
+  function loadEvals() {
+    return evalsReady ??= import('./evals.js').then(evals => {
+      let mounted = false
+      drawer.hidden = false
+      drawer.addEventListener('toggle', () => {
+        if (!drawer.open || mounted) return
+        mounted = true
+        evals.mountEvals(byId('receipts'))
+      })
+      return true
+    }, () => {
+      for (const t of tabs) if (t.dataset.tab === 'evals') t.hidden = true
+      return false
     })
-  }, () => {}), { timeout: 2000 })
+  }
+  const whenIdle = view.requestIdleCallback?.bind(view) ?? (task => view.setTimeout(task, 200))
+  whenIdle(loadEvals, { timeout: 2000 })
 
   return app
 }

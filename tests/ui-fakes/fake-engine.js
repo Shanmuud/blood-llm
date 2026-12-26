@@ -19,6 +19,7 @@ export class EngineClient {
   #manifest
   #demo
   #loaded = null
+  #simd = true
   #cancels = new Set()
   #job = 0
 
@@ -37,8 +38,9 @@ export class EngineClient {
     return (cfg.cached ?? ['stories260K']).includes(key)
   }
 
-  async load(key) {
+  async load(key, { simd = 'auto' } = {}) {
     calls.push(['load', key])
+    calls.push(['simd', simd])
     if (cfg.loadNeverResolves) return new Promise(() => {})
     await this.#held('load')
     if (cfg.loadError) throw new EngineError(cfg.loadError)
@@ -48,17 +50,22 @@ export class EngineClient {
       for (const fn of this.#listeners.progress) fn({ key, loaded: Math.round(model.bytes * part), total: model.bytes, from: 'network' })
     }
     this.#loaded = model
-    return { key, model_id: model.model_id, label: model.label, layers: model.layers, ctx: model.ctx, engine_id: 'aedfe73d', simd: true, selftest_ok: cfg.selftestOk ?? true }
+    this.#simd = simd === false ? false : !cfg.noSimd
+    return { key, model_id: model.model_id, label: model.label, layers: model.layers, ctx: model.ctx, engine_id: this.#simd ? 'aedfe73d' : '025d550b', simd: this.#simd, selftest_ok: cfg.selftestOk ?? true }
   }
 
   async story({ text, seed, temp_centi, n_gen, forks = [] }) {
-    calls.push(['story', { text, seed, n_gen, forks }])
+    calls.push(['story', { text, seed, temp_centi, n_gen, forks }])
     this.#fail('story')
     await this.#held('story')
     if (cfg.storyDelay) await this.#wait(cfg.storyDelay)
     const demo = await this.#fixture()
     const prompt_ids = text === demo.recipe.text ? demo.recipe.prompt_ids : [1, ...text.split(/(?=\s)/).map((_, i) => 100 + i)]
-    return this.#make({ prompt_ids, n_gen, seed, temp_centi, forks, text })
+    // cfg.scalarDiffers: a scalar build that writes other numbers, which the page must report without accusing.
+    const made = await this.#make({ prompt_ids, n_gen, seed, temp_centi, forks, text, odd: !this.#simd && cfg.scalarDiffers })
+    this.#tokens('story', made)
+    await this.#held('streaming')
+    return { ...made, telemetry: this.#telemetry(prompt_ids.length + n_gen) }
   }
 
   async forkChoices(story, position) {
@@ -75,6 +82,7 @@ export class EngineClient {
     const r = story.receipt
     const lied = await this.#make({ ...r, n_gen: r.gen_ids.length, lie: true })
     lied.words = story.words
+    lied.telemetry = this.#telemetry(r.prompt_ids.length + r.gen_ids.length)
     return { story: lied, tamper_spec: { tensor: 38, layer: 3, at: 937961, flip: 64, step: 25 }, draws: 1 }
   }
 
@@ -98,7 +106,7 @@ export class EngineClient {
     const job = ++this.#job
     for (let index = 0; index < (cfg.checkTokens ?? 3); index++) {
       await this.#wait(cfg.checkDelay ?? 0)
-      for (const fn of this.#listeners.token) fn({ job, index, text: ' word' })
+      for (const fn of this.#listeners.token) fn({ job, index, text: ' word', dtMs: 0.5, allocs: 0 })
     }
     const demo = await this.#fixture()
     const known = (await this.manifest()).models.some(m => m.model_id === link.model_id)
@@ -123,6 +131,16 @@ export class EngineClient {
 
   dispose() { this.cancel() }
 
+  // Half a millisecond a token on the SIMD build, two on the scalar one: a test can see the speed change.
+  #telemetry(tokens) {
+    const msPerToken = this.#simd ? 0.5 : 2
+    return { elapsedMs: tokens * msPerToken, tokPerSec: 1000 / msPerToken, allocsDelta: cfg.allocs ?? 0 }
+  }
+
+  #tokens(job, { words }) {
+    for (const w of words) for (const fn of this.#listeners.token) fn({ job, index: w.start, text: w.text, dtMs: this.#simd ? 0.5 : 2, allocs: 0 })
+  }
+
   // While cfg.hold names this kind of call, it waits until the test calls globalThis.__release().
   async #held(name) { if (cfg.hold === name) await new Promise(ok => { globalThis.__release = ok }) }
 
@@ -141,7 +159,7 @@ export class EngineClient {
   }
 
   // Words are the recorded round's, so every screen has real text. A fork swaps one word and everything after it.
-  async #make({ prompt_ids, n_gen, seed, temp_centi, forks, text, lie = false }) {
+  async #make({ prompt_ids, n_gen, seed, temp_centi, forks, text, lie = false, odd = false }) {
     const demo = await this.#fixture()
     const isDemo = seed === demo.recipe.seed && n_gen === demo.recipe.n_gen && !forks.length && (text === undefined || text === demo.recipe.text)
     const gen_ids = Array.from({ length: n_gen }, (_, i) => demo.honest.gen_ids[i % demo.honest.gen_ids.length])
@@ -163,12 +181,12 @@ export class EngineClient {
       else { words.at(-1).end = i + 1; words.at(-1).text += piece }
     })
     const layers = demo.layers, links = new Uint8Array((prompt_ids.length + n_gen) * (layers + 2) * 32)
-    const last = isDemo
+    const last = isDemo && !odd
       ? unhex(lie ? demo.liar.final : cfg.hashMismatch ? demo.liar.final : demo.honest.final)
-      : new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode([seed, n_gen, prompt_ids, tag, lie].join('|'))))
+      : new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode([seed, n_gen, prompt_ids, tag, lie, ...(odd ? ['odd'] : [])].join('|'))))
     links.set(last, links.length - 32)
     const receipt = {
-      receipt_version: 1, wasm_abi_version: 1, scoring_mode: 2, model_id: this.#loaded?.model_id ?? 1, engine_id: 'aedfe73d',
+      receipt_version: 1, wasm_abi_version: 1, scoring_mode: 2, model_id: this.#loaded?.model_id ?? 1, engine_id: this.#simd ? 'aedfe73d' : '025d550b',
       gguf_sha256: '0'.repeat(64), tokenizer_sha256: '0'.repeat(64),
       prompt_ids, seed, temp_centi, forks, gen_ids, layers, links, final: hex(last), tamper_spec: null,
     }
