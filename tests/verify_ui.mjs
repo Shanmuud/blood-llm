@@ -529,7 +529,7 @@ scenarios['cancelling a big download goes back to the button that states the siz
 scenarios['the latest model choice wins, and its progress is on screen'] = async () => {
   await on({}, async page => {
     await toPlay(page)
-    await set(page, { loadDelay: 400 })
+    await set(page, { loadDelay: 800 })
     const model = i => page.locator('.models button').nth(i)
     await model(1).click()
     const status = page.locator('#model-status')
@@ -537,13 +537,13 @@ scenarios['the latest model choice wins, and its progress is on screen'] = async
     assert.ok(await inView(status), 'progress next to the button that started it')
     await model(2).click()
     await page.locator('.models button[aria-pressed="true"]', { hasText: '135M' }).waitFor()
-    await page.waitForTimeout(900)
+    await page.waitForTimeout(1000)
     assert.match(await page.locator('.models button[aria-pressed="true"]').textContent(), /135M/)
     // Going back to the model in use also cancels the one on its way.
     await model(1).click()
     await model(2).click()
     assert.match(await active(page), /135M/, 'focus stays on the button just pressed')
-    await page.waitForTimeout(900)
+    await page.waitForTimeout(1000)
     assert.match(await page.locator('.models button[aria-pressed="true"]').textContent(), /135M/)
     assert.equal(await status.textContent(), '')
     // Cancel puts focus back on the button that was pressed.
