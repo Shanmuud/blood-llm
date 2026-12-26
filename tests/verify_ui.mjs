@@ -640,6 +640,102 @@ scenarios['no stale download note, and the link box shows whole lines'] = async 
   })
 }
 
+scenarios['cancelling from the model row clears every status line'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await set(page, { storyDelay: 5000 })
+    await page.locator('#own-text').fill('Tom had a dog')
+    await button(page, 'Start').click()
+    await page.locator('#own-status button').waitFor()
+    await page.locator('.models button').nth(0).click()
+    assert.equal(await page.locator('#own-status').textContent(), '')
+    assert.equal(await page.locator('#model-status').textContent(), '')
+    assert.equal(await announced(page), 'Cancelled.')
+  })
+}
+
+scenarios['leaving a screen cancels the job it started'] = async () => {
+  const cancels = page => calls(page, 'cancel').then(c => c.length)
+  await on({}, async page => {
+    await toPlay(page)
+    await set(page, { loadDelay: 20000 })
+    await page.locator('.models button').nth(2).click()
+    await page.locator('#model-status button').waitFor()
+    await button(page, 'Dare a friend').click()
+    assert.ok(await cancels(page) >= 1, 'the download was left running')
+    await set(page, { loadDelay: 0 })
+    await button(page, 'Send it honest').click()
+    await headline(page, 'Your link is ready')
+
+    await button(page, 'Back to the story').click()
+    await button(page, 'Dare a friend').click()
+    await set(page, { linkDelay: 20000 })
+    await button(page, 'Send it honest').click()
+    const before = await cancels(page)
+    await button(page, 'Back to the story').click()
+    assert.ok(await cancels(page) > before, 'the link job was left running')
+
+    await set(page, { loadDelay: 20000 })
+    await page.locator('.models button').nth(1).click()
+    await set(page, { loadDelay: 300 })
+    await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
+    await button(page, 'Check it').click()
+    await headline(page, HONEST)
+  })
+}
+
+scenarios['a new story beats a fork still growing, without stealing focus'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('.story button.word', { hasText: 'park' }).click()
+    await set(page, { storyDelay: 2000 })
+    await page.locator('button.choice').first().click()
+    await set(page, { storyDelay: 300 })
+    await page.locator('.models button').nth(1).click()
+    await page.locator('#choices').waitFor({ state: 'detached' })
+    assert.notEqual(await active(page), 'BODY')
+    await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
+    await page.waitForTimeout(2200)
+    assert.equal(await page.locator('#fork').count(), 0, 'the older fork must not come back')
+    assert.match(await page.locator('.models button[aria-pressed="true"]').textContent(), /15M/)
+  })
+}
+
+scenarios['nothing queues unseen behind another job on the play screen'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const word = text => page.locator('.story button.word', { hasText: text })
+    // A second word while the first version is still growing: the first is dropped, not waited for.
+    await word('park').click()
+    await set(page, { storyDelay: 20000 })
+    await page.locator('button.choice').first().click()
+    await word('friends').click()
+    await page.locator('button.choice').first().waitFor({ timeout: 3000 })
+    // A word while a model is on its way: say so, and leave the download alone.
+    await set(page, { storyDelay: 0, loadDelay: 500 })
+    await page.locator('.models button').nth(1).click()
+    assert.equal(await page.locator('#choices').count(), 0, 'choices of the old story close')
+    const asked = (await calls(page, 'forkChoices')).length
+    await word('park').click()
+    await page.locator('#choices').getByText('Your new story is on its way.').waitFor()
+    assert.equal((await calls(page, 'forkChoices')).length, asked)
+    await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
+  })
+}
+
+scenarios['a disabled button looks disabled'] = async () => {
+  await on({ fake: { linkDelay: 5000 } }, async page => {
+    await toPlay(page)
+    await button(page, 'Dare a friend').click()
+    await button(page, 'Send it honest').click()
+    const other = button(page, 'Hide one lie')
+    await other.hover({ force: true })
+    const style = await other.evaluate(e => { const s = getComputedStyle(e); return [e.disabled, s.cursor, s.borderTopStyle] })
+    assert.deepEqual(style, [true, 'default', 'dashed'])
+    assert.deepEqual(await page.evaluate(inspect), [])
+  })
+}
+
 // PLAN.md 5.2, one entry per row and reason: verdict, then the headline it must show.
 const probes = DEMO.verdict.probes
 const V = (code, reason, extra = {}) => ({ code, reason, step: null, layer: null, cause: null, comparisons: 0, probes: [], ...extra })

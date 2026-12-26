@@ -33,6 +33,7 @@ No other colours. Dim with `--muted`, never with `opacity`.
 - The first screen at 375 × 667 shows the question and both cards, and nothing else to press. Credits and the receipts drawer are below the fold.
 - One spacing scale (`--s1` to `--s4`), one radius (`--radius`).
 - A job's progress, Cancel and errors appear beside the control that started it, on screen.
+- A job belongs to the screen that started it: leaving the screen cancels it. Disabled buttons look disabled.
 - Cancel and failure keep keyboard focus, and a failure offers a way on (try again, or back).
 
 ## Screenshot Capture

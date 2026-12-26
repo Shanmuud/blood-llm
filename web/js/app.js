@@ -110,6 +110,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   let turn = 0, painted = false
   /** Replaces the screen, and moves focus to its headline. Returns a test for "is this screen still up?". */
   function show(state, title, children, { tone = '', icon, focus = true } = {}) {
+    if (owned.size) cancel()
     const mine = ++turn
     app.state = state
     const heading = el('h1', { id: 'headline', tabindex: '-1' }, icon && el('span', { class: 'icon', 'aria-hidden': 'true', text: icon }), title)
@@ -152,9 +153,18 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
     if (!loaded.selftest_ok) throw Object.assign(new Error('self-test failed'), { code: 'selftest' })
   }
+  // Jobs a screen started, not yet settled. The takeover is not one: it belongs to the whole visit.
+  const owned = new Set()
   const cancel = () => {
     cancels++
+    owned.clear()
     engine?.cancel()
+  }
+  /** queue() for a screen's own job: leaving that screen cancels it, so nothing runs where it cannot be seen. */
+  const task = job => {
+    const mine = {}
+    owned.add(mine)
+    return queue(job).finally(() => owned.delete(mine))
   }
 
   // ---- the recorded round, and the takeover that re-runs it live ----------------------------------------------
@@ -286,8 +296,11 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         else if (writing) { // back to the model in use: drop the one on its way
           requests++
           writing = false
+          onProgress = null
           cancel()
+          ownStatus.replaceChildren()
           modelStatus.replaceChildren()
+          announce('Cancelled.')
         }
       },
     })))
@@ -321,6 +334,13 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   }
 
   let choosing = 0
+  /** next: where focus goes if it was inside the closing choices (WebKit does not focus a clicked button). */
+  function closeChoices(next) {
+    const box = root.getElementById('choices'), held = box?.contains(root.activeElement)
+    box?.remove()
+    if (held) next?.focus()
+    for (const word of main.querySelectorAll('.word[aria-expanded="true"]')) word.setAttribute('aria-expanded', 'false')
+  }
   async function openChoices(source, word, origin, section) {
     const mine = ++choosing, name = bare(word.text), position = word.start - source.receipt.prompt_ids.length
     const close = () => {
@@ -329,14 +349,23 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       origin.setAttribute('aria-expanded', 'false')
       origin.focus()
     }
-    root.getElementById('choices')?.remove()
-    for (const other of main.querySelectorAll('.word[aria-expanded="true"]')) other.setAttribute('aria-expanded', 'false')
+    closeChoices(origin)
     origin.setAttribute('aria-expanded', 'true')
     const box = el('div', { id: 'choices', class: 'choices panel', role: 'group', 'aria-label': `Other words for ${name}` }, el('p', { text: `Finding other words for '${name}'…` }))
     section.append(box)
+    // Never queue behind a story on its way: it would be a silent wait, and its answer would be about the old story.
+    if (writing) {
+      const wait = 'Your new story is on its way. Wait for it, or cancel it first.'
+      const done = button('Close', close)
+      box.replaceChildren(el('p', { text: wait }), actions(done))
+      announce(wait)
+      done.focus()
+      return
+    }
+    if (owned.size) cancel() // a version still growing is dropped for this newer tap
     let choices
     try {
-      choices = await queue(async () => {
+      choices = await task(async () => {
         await use(source.receipt.model_id)
         return engine.forkChoices(source, position)
       })
@@ -362,7 +391,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     box.replaceChildren(el('p', { text: 'Growing your version…' }), actions(stop))
     stop.focus()
     try {
-      const next = await queue(async () => {
+      const next = await task(async () => {
         await use(source.receipt.model_id)
         return engine.story({ text, seed, temp_centi, n_gen, forks })
       })
@@ -384,7 +413,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   let requests = 0, writing = false
   /** A new story from typed text, on this model or another. A bigger model is downloaded only from here: a click. */
   async function newStory(text, modelId, status, origin) {
-    if (writing) cancel() // only the latest request may win
+    if (owned.size) cancel() // only the latest request may win: a story or a fork still on its way is dropped
+    closeChoices(origin)
+    // WebKit drops focus to the body when a button is pressed: put it on the control that was used.
+    if (root.activeElement === root.body) origin?.focus()
     writing = true
     const request = ++requests, mine = turn
     const latest = () => request === requests && mine === turn
@@ -396,9 +428,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     status.replaceChildren(note, ' ', button('Cancel', cancel))
     status.scrollIntoView({ block: 'nearest' })
     announce(note.textContent)
-    onProgress = ({ loaded: done, total }) => { note.textContent = done < total ? `Getting the model: ${megabytes(done)} of ${megabytes(total)}` : 'Writing your story…' }
+    const report = ({ loaded: done, total }) => { note.textContent = done < total ? `Getting the model: ${megabytes(done)} of ${megabytes(total)}` : 'Writing your story…' }
+    onProgress = report
     try {
-      const next = await queue(async () => {
+      const next = await task(async () => {
         await use(modelId)
         return engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })
       })
@@ -414,10 +447,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       announce(problem(error))
       if (held) origin?.focus()
     } finally {
-      if (request === requests) {
-        writing = false
-        onProgress = null
-      }
+      if (request === requests) writing = false
+      if (onProgress === report) onProgress = null // a newer job's handler is not ours to clear
     }
   }
 
@@ -453,7 +484,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     stop.focus()
     announce('Making your link…')
     try {
-      const { fragment } = await queue(async () => {
+      const { fragment } = await task(async () => {
         await use(source.receipt.model_id)
         return engine.link(hide ? (await engine.lie(source)).story : source)
       })
@@ -535,13 +566,15 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }))])
     const retry = () => offer(hash, link, runCheck)
     let done = 0
-    onToken = () => {
+    const tick = () => {
       note.textContent = ''
       if (total) bar.value = Math.min(++done, total)
     }
-    onProgress = ({ loaded: got, total: size }) => { note.textContent = got < size ? `Getting the model: ${megabytes(got)} of ${megabytes(size)}` : '' }
+    const report = ({ loaded: got, total: size }) => { note.textContent = got < size ? `Getting the model: ${megabytes(got)} of ${megabytes(size)}` : '' }
+    onToken = tick
+    onProgress = report
     try {
-      const result = await queue(async () => {
+      const result = await task(async () => {
         const model = link && modelFor(link.model_id)
         // A failed self-test is still checked: check() answers it with its own verdict.
         if (model) await use(model.model_id).catch(error => { if (error.code !== 'selftest') throw error })
@@ -564,7 +597,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         : notAVerdict('inconclusive', error?.code === 'model_fetch' ? 'model_fetch' : 'engine_error')
       verdictScreen({ verdict: failed }, undefined, retry)
     } finally {
-      onToken = onProgress = null
+      if (onToken === tick) onToken = null
+      if (onProgress === report) onProgress = null
     }
   }
 
