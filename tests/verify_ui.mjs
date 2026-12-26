@@ -927,7 +927,7 @@ scenarios['a late result never pulls the visitor out of what they went on to do'
     const caret = () => field.evaluate(e => [e === document.activeElement, e.selectionStart])
     const typeAhead = async () => {
       await field.fill('Tom had a dog')
-      await field.press('Home')
+      await field.evaluate(e => e.setSelectionRange(0, 0))
     }
     // A lookup that finishes while they type.
     await set(page, { hold: 'forkChoices' })
