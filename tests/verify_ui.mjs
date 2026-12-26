@@ -1172,7 +1172,7 @@ const runOne = async ([name, run]) => {
   catch (error) { failed.push(name); console.log(`FAIL ${name}\n  ${error.message.split('\n').slice(0, 40).join('\n  ')}`) }
 }
 for (const entry of quiet) await runOne(entry)
-await Promise.all(Array.from({ length: 4 }, async () => { while (busy.length) await runOne(busy.shift()) }))
+await Promise.all(Array.from({ length: 6 }, async () => { while (busy.length) await runOne(busy.shift()) }))
 await browser.close()
 server.close()
 console.log(`verify_ui (${BROWSER}${FAST ? ', fast' : ''}): ${queue.length - failed.length} of ${queue.length} passed`)
