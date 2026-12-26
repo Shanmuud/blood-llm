@@ -495,6 +495,10 @@ scenarios['text from the visitor or from a link never becomes markup'] = async (
 }
 
 // ---- cancel, retry, focus: the paths a visitor takes when something is slow or fails ------------------------
+async function release(page) {
+  await page.waitForFunction(() => globalThis.__release)
+  await page.evaluate(() => { const go = globalThis.__release; delete globalThis.__release; go() })
+}
 const set = (page, changes) => page.evaluate(c => Object.assign(globalThis.__fake, c), changes)
 const active = page => page.evaluate(() => document.activeElement.matches('button') ? document.activeElement.textContent : document.activeElement.tagName)
 const inView = async locator => {
@@ -600,7 +604,7 @@ scenarios['a failed download says so and can be tried again'] = async () => {
 scenarios['dare without a story or an engine still has a way out'] = async () => {
   await on({ hash: link().slice(0, -5), fake: { loadError: 'wasm_failed' } }, async page => {
     await button(page, 'Dare someone back').click()
-    await page.getByText("This browser can't run the live parts").waitFor()
+    await page.locator('main p', { hasText: "This browser can't run the live parts" }).waitFor()
     await button(page, 'Back to the start').click()
     await headline(page, 'Tap the liar')
   })
@@ -843,6 +847,7 @@ scenarios['a recorded round that did not load can be tried again'] = async () =>
   await on({ round, allow, hash: '#r=zzzz' }, async page => {
     await button(page, 'Dare someone back').click()
     await page.locator('main p', { hasText: "The recorded round didn't load." }).waitFor()
+    await page.waitForFunction(text => document.getElementById('announce').textContent === text, "The recorded round didn't load.", { timeout: 3000 })
     assert.doesNotMatch(await main(page), /browser can't run/, 'a failed download is not the browser')
     await button(page, 'Try again').click() // still down: the offer stays
     await button(page, 'Try again').waitFor()
@@ -884,6 +889,94 @@ scenarios['a word lookup says what it is doing and can be cancelled'] = async ()
     await park.click()
     await page.locator('button.choice').first().click()
     assert.equal(await announced(page), 'Growing your version…')
+  })
+}
+
+scenarios['a screen that was still starting keeps focus on its headline and says what arrived'] = async () => {
+  for (const [fake, said] of [[{ hold: 'load' }, 'Ready. Tap a word to change the story.'], [{ hold: 'load', loadError: 'model_fetch' }, "This browser can't run the live parts, so this round stays recorded."]]) {
+    await on({ fake }, async page => {
+      await playRound(page)
+      await page.getByText('Starting the model…').waitFor()
+      await release(page)
+      await page.getByText('Starting the model…').waitFor({ state: 'detached' })
+      assert.equal(await focused(page), 'headline')
+      assert.equal(await announced(page), said)
+    })
+  }
+  await on({ fake: { hold: 'load' }, hash: '#r=zzzz' }, async page => {
+    await button(page, 'Dare someone back').click()
+    await page.getByText('Starting the model…').waitFor()
+    await release(page)
+    await button(page, 'Send it honest').waitFor()
+    assert.equal(await focused(page), 'headline')
+    assert.equal(await announced(page), 'Ready. Choose how to send your story.')
+  })
+}
+
+scenarios['a late result never pulls the visitor out of what they went on to do'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const word = page.locator('.story').first().locator('button.word').first()
+    const field = page.locator('#own-text')
+    const caret = () => field.evaluate(e => [e === document.activeElement, e.selectionStart])
+    const typeAhead = async () => {
+      await field.fill('Tom had a dog')
+      await field.press('Home')
+    }
+    // A lookup that finishes while they type.
+    await set(page, { hold: 'forkChoices' })
+    await word.click()
+    await typeAhead()
+    await release(page)
+    await page.locator('button.choice').first().waitFor()
+    assert.deepEqual(await caret(), [true, 0])
+    assert.match(await announced(page), /^Instead of '/)
+    // A version that finishes while they type.
+    await set(page, { hold: 'story' })
+    await page.locator('button.choice').first().click()
+    await typeAhead()
+    await release(page)
+    await page.locator('#fork').waitFor()
+    assert.deepEqual(await caret(), [true, 0])
+    // A new story that finishes while they type the one after it.
+    await button(page, 'Start').click()
+    await typeAhead()
+    await release(page)
+    await page.locator('#fork').waitFor({ state: 'detached' })
+    assert.deepEqual(await caret(), [true, 0])
+    // Somewhere else on the screen is theirs too.
+    await set(page, { hold: null })
+    await word.click()
+    await set(page, { hold: 'story' })
+    await page.locator('button.choice').first().click()
+    const model = page.locator('.models button').nth(2)
+    await model.focus()
+    await release(page)
+    await page.locator('#fork').waitFor()
+    assert.ok(await model.evaluate(e => e === document.activeElement), 'still on the model button')
+  })
+  // A whole new screen does not pull them up from the credits below it. It is announced instead.
+  await on({}, async page => {
+    await toPlay(page)
+    await button(page, 'Dare a friend').click()
+    await set(page, { hold: 'link' })
+    await button(page, 'Send it honest').click()
+    const credit = page.locator('footer a').first()
+    await credit.focus()
+    await release(page)
+    await headline(page, 'Your link is ready')
+    assert.ok(await credit.evaluate(e => e === document.activeElement), 'still on the credit')
+    assert.equal(await announced(page), 'Your link is ready')
+  })
+  // A download offer that arrives after they moved on does not take focus either.
+  await on({}, async page => {
+    await backToA15MStory(page)
+    await set(page, { hold: 'cache' })
+    await page.locator('.story button.word').first().click()
+    await page.locator('#own-text').fill('Tom')
+    await release(page)
+    await page.locator('#choices').getByRole('button', { name: /Download/ }).waitFor()
+    assert.equal(await focused(page), 'own-text')
   })
 }
 

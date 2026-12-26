@@ -35,6 +35,7 @@ No other colours. Dim with `--muted`, never with `opacity`.
 - A job's progress, Cancel and errors appear beside the control that started it, on screen.
 - A job belongs to the screen that started it: leaving the screen cancels it. Disabled buttons look disabled.
 - Cancel and failure keep keyboard focus, and a failure offers a way on (try again, or back).
+- A late result takes focus only from someone still waiting for it: on the control that started it, its status line, or nowhere. Anyone who has moved on keeps their control and caret, and hears the result announced. So after Enter in the story field, focus stays in the field when the story arrives.
 
 ## Screenshot Capture
 
@@ -42,7 +43,7 @@ No other colours. Dim with `--muted`, never with `opacity`.
 
 ## Navigation
 
-Seven states, one screen each: `guess` → `reveal` → `play` → `dare`, and from a link `checking` / `landing` → `verdict`. Focus moves to each new headline. One `aria-live="polite"` region announces results.
+Seven states, one screen each: `guess` → `reveal` → `play` → `dare`, and from a link `checking` / `landing` → `verdict`. Focus moves to each new headline; a visitor who is elsewhere on the page (the credits, the drawer) is not pulled away, and the headline is announced instead. One `aria-live="polite"` region announces results.
 
 ## Visual Standards
 

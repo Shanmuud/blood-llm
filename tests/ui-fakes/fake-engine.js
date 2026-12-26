@@ -32,6 +32,7 @@ export class EngineClient {
 
   // A plain timer: the real lookup cannot be cancelled either.
   async isCached(key) {
+    await this.#held('cache')
     if (cfg.cacheDelay) await new Promise(ok => setTimeout(ok, cfg.cacheDelay))
     return (cfg.cached ?? ['stories260K']).includes(key)
   }
@@ -39,6 +40,7 @@ export class EngineClient {
   async load(key) {
     calls.push(['load', key])
     if (cfg.loadNeverResolves) return new Promise(() => {})
+    await this.#held('load')
     if (cfg.loadError) throw new EngineError(cfg.loadError)
     const model = (await this.manifest()).models.find(m => m.key === key)
     for (const part of [0.5, 1]) {
@@ -52,6 +54,7 @@ export class EngineClient {
   async story({ text, seed, temp_centi, n_gen, forks = [] }) {
     calls.push(['story', { text, seed, n_gen, forks }])
     this.#fail('story')
+    await this.#held('story')
     if (cfg.storyDelay) await this.#wait(cfg.storyDelay)
     const demo = await this.#fixture()
     const prompt_ids = text === demo.recipe.text ? demo.recipe.prompt_ids : [1, ...text.split(/(?=\s)/).map((_, i) => 100 + i)]
@@ -61,6 +64,7 @@ export class EngineClient {
   async forkChoices(story, position) {
     calls.push(['forkChoices', position])
     this.#fail('forkChoices')
+    await this.#held('forkChoices')
     if (cfg.forkDelay) await this.#wait(cfg.forkDelay)
     return CHOICES.map((word, i) => ({ token: 500 + i, word, p: [0.41, 0.22, 0.14, 0.09, 0.06, 0.04, 0.004][i] }))
   }
@@ -77,6 +81,7 @@ export class EngineClient {
   async link(story, { short = false } = {}) {
     calls.push(['link', { short }])
     this.#fail('link')
+    await this.#held('link')
     if (cfg.linkDelay) await this.#wait(cfg.linkDelay)
     return short ? { fragment: encodeFork(story.receipt), detail: 0 } : encodeTrace(story.receipt)
   }
@@ -117,6 +122,9 @@ export class EngineClient {
   }
 
   dispose() { this.cancel() }
+
+  // While cfg.hold names this kind of call, it waits until the test calls globalThis.__release().
+  async #held(name) { if (cfg.hold === name) await new Promise(ok => { globalThis.__release = ok }) }
 
   #fail(method) { const code = cfg.errors?.[method]; if (code) throw new EngineError(code) }
 

@@ -7,6 +7,8 @@ const RECORDED = 'Recorded round'
 const QUESTION = 'One of these AIs was tampered with. Tap the liar.'
 const OFF = "This browser can't run the live parts, so this round stays recorded."
 const NO_ROUND = "The recorded round didn't load."
+const TAPPABLE = 'Ready. Tap a word to change the story.'
+const SENDABLE = 'Ready. Choose how to send your story.'
 const FULL = `A link can carry ${LIMITS.forks} swapped words. Pick an earlier word, or dare a friend with this one.`
 const STARTING = 'Starting the model…'
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
@@ -93,6 +95,28 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const panel = (label, ...children) => el('div', { class: 'panel' }, label && el('p', { class: 'chip', text: label }), ...children)
   const announce = text => { announcer.textContent = text }
 
+  // A result that arrives late takes focus only from a visitor still waiting for it: on one of the places given, or
+  // nowhere (WebKit drops focus to the body when a button is pressed). Anyone who has moved on keeps their place.
+  const stillWaiting = (...places) => !root.activeElement || root.activeElement === root.body || places.some(place => place?.contains(root.activeElement))
+  /** Puts a result in its line or box. */
+  function settle(box, content, target, from) {
+    const waiting = stillWaiting(box, from)
+    box.replaceChildren(...content)
+    if (waiting) target.focus()
+  }
+  /** Redraws the screen with a result. A visitor who has moved on stays on the same control, caret and all. */
+  function redraw(render, arrive, ...places) {
+    const at = root.activeElement ?? root.body, waiting = stillWaiting(...places)
+    if (!waiting && !main.contains(at)) return render() // outside the screen: nothing of theirs is replaced
+    const alike = () => [...main.querySelectorAll(at.tagName)].filter(n => n.id === at.id && n.textContent === at.textContent && n.dataset.start === at.dataset.start)
+    const place = waiting ? -1 : alike().indexOf(at), { selectionStart, selectionEnd } = at
+    render()
+    const same = alike()[place]
+    ;(same ?? arrive()).focus()
+    same?.setSelectionRange?.(selectionStart, selectionEnd)
+  }
+  const headline = () => root.getElementById('headline')
+
   /** A story as text. render(word, body) may return the node for one word. */
   function story(words, { tag = 'p', cls = 'story', render } = {}) {
     const node = el(tag, { class: cls })
@@ -110,15 +134,17 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   })
 
   let turn = 0, painted = false
-  /** Replaces the screen, and moves focus to its headline. Returns a test for "is this screen still up?". */
+  /** Replaces the screen and moves focus to its headline, or announces it to a visitor who is elsewhere on the page.
+   *  Returns a test for "is this screen still up?". */
   function show(state, title, children, { tone = '', icon, focus = true } = {}) {
     if (owned.size) cancel()
-    const mine = ++turn
+    const mine = ++turn, moving = painted && focus, take = moving && stillWaiting(main) // asked before the screen goes
     app.state = state
     const heading = el('h1', { id: 'headline', tabindex: '-1' }, icon && el('span', { class: 'icon', 'aria-hidden': 'true', text: icon }), title)
     main.className = tone
     main.replaceChildren(heading, ...children.filter(Boolean))
-    if (painted && focus) heading.focus()
+    if (take) heading.focus()
+    else if (moving) announce(title)
     painted = true
     return () => mine === turn
   }
@@ -177,13 +203,12 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   /** True when using this model would mean downloading it. The 1 MB model is part of the page. */
   const absent = async model => loaded?.model_id !== model.model_id && model.model_id !== 1 && !(await engine.isCached(model.key))
   /** Puts the one button that states the size in a screen's own line. Nothing starts until it is pressed. */
-  function needsClick(slot, id, go, ...more) {
+  function needsClick(slot, id, go, from, ...more) {
     const size = megabytes(modelFor(id).bytes), text = `This story needs a ${size} model`
     const get = button(`Download ${size}`, go)
-    slot.replaceChildren(el('span', { text }), ' ', get, ' ', ...more)
+    settle(slot, [el('span', { text }), ' ', get, ' ', ...more], get, from)
     slot.scrollIntoView({ block: 'nearest' })
     announce(text)
-    get.focus()
   }
   /** What a job on model `id` is doing: names the size while it is being loaded, and follows the download. */
   function progressNote(id, doing) {
@@ -309,7 +334,11 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
         live.status === 'off' && actions(button('Back to the start', () => guessScreen())),
       ], { focus })
-      if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') playScreen({ focus: false }) })
+      if (live.status !== 'off') takeover().then(() => {
+        if (!current() || live.status === 'pending') return
+        redraw(() => playScreen({ focus: false }), headline, headline())
+        announce(live.status === 'ok' ? TAPPABLE : OFF)
+      })
       return
     }
     // Each control that starts a model job has its status line beside it, where the visitor is looking.
@@ -412,31 +441,28 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     // A link with more swaps than this would not open, so the next one is not offered.
     if (source.receipt.forks.filter(([at]) => at < position).length >= LIMITS.forks) {
       const done = button('Close', close)
-      box.replaceChildren(el('p', { text: FULL }), actions(done))
+      settle(box, [el('p', { text: FULL }), actions(done)], done, origin)
       announce(FULL)
-      done.focus()
       return
     }
     const id = source.receipt.model_id, stale = () => mine !== choosing || !box.isConnected
     if (!sized && await absent(modelFor(id))) {
-      if (!stale()) needsClick(box, id, () => openChoices(source, word, origin, section, true), button('Close', close))
+      if (!stale()) needsClick(box, id, () => openChoices(source, word, origin, section, true), origin, button('Close', close))
       return
     }
     if (stale()) return
     const progress = progressNote(id, `Finding other words for '${name}'…`)
     const stop = button('Cancel', cancel)
-    box.replaceChildren(progress.note, ' ', stop)
+    settle(box, [progress.note, ' ', stop], stop, origin)
     announce(progress.note.textContent)
-    stop.focus()
     let choices
     try {
       choices = await task(() => withModel(id, () => engine.forkChoices(source, position)))
     } catch (error) {
       if (stale()) return
       const done = button('Close', close)
-      box.replaceChildren(el('p', { text: problem(error) }), actions(done))
+      settle(box, [el('p', { text: problem(error) }), actions(done)], done)
       announce(problem(error))
-      done.focus()
       return
     } finally {
       progress.finished()
@@ -445,37 +471,34 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box, close) },
       el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) })))
     const intro = options.length ? `Instead of '${name}':` : 'No other word fits here. Try another one.'
-    box.replaceChildren(el('p', { text: intro }), actions(...options, button('Close', close)))
+    const shut = button('Close', close)
+    settle(box, [el('p', { text: intro }), actions(...options, shut)], options[0] ?? shut)
     announce(intro)
-    box.querySelector('button').focus()
   }
 
   async function fork(source, position, choice, box, close, sized = false) {
     const forks = [...source.receipt.forks.filter(([at]) => at < position), [position, choice.token]]
     const { text, seed, temp_centi, n_gen } = play, mine = turn, id = source.receipt.model_id
     if (!sized && await absent(modelFor(id))) {
-      if (mine === turn && box.isConnected) needsClick(box, id, () => fork(source, position, choice, box, close, true), button('Close', close))
+      if (mine === turn && box.isConnected) needsClick(box, id, () => fork(source, position, choice, box, close, true), null, button('Close', close))
       return
     }
     if (mine !== turn || !box.isConnected) return
     const stop = button('Cancel', cancel), progress = progressNote(id, 'Growing your version…')
-    box.replaceChildren(progress.note, ' ', stop)
+    settle(box, [progress.note, ' ', stop], stop)
     announce(progress.note.textContent)
-    stop.focus()
     try {
       const next = await task(() => withModel(id, () => engine.story({ text, seed, temp_centi, n_gen, forks })))
       if (mine !== turn || !box.isConnected) return
       play.fork = next
-      playScreen({ focus: false })
-      root.getElementById('fork-title').focus()
+      redraw(() => playScreen({ focus: false }), () => root.getElementById('fork-title'), box)
       announce(`Your version is ready. It now says: ${textOf(next.words)}`)
     } catch (error) {
       if (mine !== turn || !box.isConnected) return
       announce(problem(error))
       if (error?.code === 'cancelled') return close()
       const done = button('Close', close)
-      box.replaceChildren(el('p', { text: problem(error) }), actions(done))
-      done.focus()
+      settle(box, [el('p', { text: problem(error) }), actions(done)], done)
     } finally {
       progress.finished()
     }
@@ -497,7 +520,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     let progress
     try {
       if (!sized && await absent(model)) {
-        if (latest()) needsClick(status, modelId, () => newStory(text, modelId, status, origin, true))
+        if (latest()) needsClick(status, modelId, () => newStory(text, modelId, status, origin, true), origin)
         return
       }
       if (!latest()) return
@@ -508,7 +531,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       const next = await task(() => withModel(modelId, () => engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })))
       if (!latest()) return
       play = { story: next, text, seed, temp_centi: 80, n_gen: model.story_tokens, modelId, fork: null }
-      playScreen()
+      redraw(() => playScreen({ focus: false }), headline, status, origin)
       announce(`New story: ${textOf(next.words)}`)
     } catch (error) {
       if (!latest()) return
@@ -524,7 +547,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   }
 
   // ---- 4. dare ------------------------------------------------------------------------------------------------
-  function dareScreen(source) {
+  function dareScreen(source, { focus = true } = {}) {
     const title = 'Send this to a friend. Can they tell?'
     if (!source) {
       const lost = live.status === 'lost' && !demo
@@ -532,8 +555,12 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         el('p', { class: 'muted', text: lost ? NO_ROUND : live.status === 'off' ? OFF : STARTING }),
         lost && actions(button('Try again', () => { takeover(); dareScreen() }, 'primary')),
         demo && actions(button('Back to the start', () => guessScreen())),
-      ])
-      if (!lost && live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') dareScreen(live.story) })
+      ], { focus })
+      if (!lost && live.status !== 'off') takeover().then(() => {
+        if (!current() || live.status === 'pending') return
+        redraw(() => dareScreen(live.story, { focus: false }), headline, headline())
+        announce(live.story ? SENDABLE : live.status === 'lost' ? NO_ROUND : OFF)
+      })
       return
     }
     const status = el('p', { id: 'dare-status' })
@@ -544,7 +571,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       el('div', { class: 'pair' }, honest, lie),
       status,
       demo && actions(button('Back to the story', () => playScreen())),
-    ])
+    ], { focus })
   }
 
   /** Both choices show the same progress, the same preview and the same kind of link. */
@@ -555,7 +582,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (!sized && await absent(modelFor(id))) {
       if (mine !== turn) return
       for (const b of choices) b.disabled = false
-      needsClick(status, id, () => makeLink(source, hide, status, origin, true))
+      needsClick(status, id, () => makeLink(source, hide, status, origin, true), origin)
       return
     }
     if (mine !== turn) return
@@ -569,9 +596,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     } catch (error) {
       if (mine !== turn) return
       for (const b of choices) b.disabled = false
+      const waiting = stillWaiting(status, origin)
       status.textContent = problem(error)
       announce(problem(error))
-      origin.focus()
+      if (waiting) origin.focus()
     } finally {
       progress.finished()
     }
