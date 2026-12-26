@@ -61,6 +61,7 @@ export class EngineClient {
   async forkChoices(story, position) {
     calls.push(['forkChoices', position])
     this.#fail('forkChoices')
+    if (cfg.forkDelay) await this.#wait(cfg.forkDelay)
     return CHOICES.map((word, i) => ({ token: 500 + i, word, p: [0.41, 0.22, 0.14, 0.09, 0.06, 0.04, 0.004][i] }))
   }
 

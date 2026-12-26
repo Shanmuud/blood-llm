@@ -866,6 +866,27 @@ scenarios['a screen without live parts still has a way back'] = async () => {
   })
 }
 
+scenarios['a word lookup says what it is doing and can be cancelled'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const park = page.locator('.story button.word', { hasText: 'park' })
+    await set(page, { forkDelay: 5000 }) // the model is already loaded: only the lookup is slow
+    await park.click()
+    await page.locator('#choices').getByRole('button', { name: 'Cancel' }).waitFor({ timeout: 2000 })
+    assert.equal(await announced(page), "Finding other words for 'park'…")
+    assert.equal(await active(page), 'Cancel')
+    assert.ok(await inView(page.locator('#choices')))
+    await page.keyboard.press('Enter')
+    await page.locator('#choices').getByText('Cancelled.').waitFor()
+    await button(page, 'Close').click()
+    assert.ok(await park.evaluate(e => e === document.activeElement), 'back on the word')
+    await set(page, { forkDelay: 0, storyDelay: 5000 })
+    await park.click()
+    await page.locator('button.choice').first().click()
+    assert.equal(await announced(page), 'Growing your version…')
+  })
+}
+
 scenarios['a disabled button looks disabled'] = async () => {
   await on({ fake: { linkDelay: 5000 } }, async page => {
     await toPlay(page)

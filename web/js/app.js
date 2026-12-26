@@ -424,11 +424,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
     if (stale()) return
     const progress = progressNote(id, `Finding other words for '${name}'…`)
-    if (loaded?.model_id !== id) {
-      const stop = button('Cancel', cancel)
-      box.replaceChildren(progress.note, ' ', stop)
-      stop.focus()
-    }
+    const stop = button('Cancel', cancel)
+    box.replaceChildren(progress.note, ' ', stop)
+    announce(progress.note.textContent)
+    stop.focus()
     let choices
     try {
       choices = await task(() => withModel(id, () => engine.forkChoices(source, position)))
@@ -461,6 +460,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (mine !== turn || !box.isConnected) return
     const stop = button('Cancel', cancel), progress = progressNote(id, 'Growing your version…')
     box.replaceChildren(progress.note, ' ', stop)
+    announce(progress.note.textContent)
     stop.focus()
     try {
       const next = await task(() => withModel(id, () => engine.story({ text, seed, temp_centi, n_gen, forks })))
