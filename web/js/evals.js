@@ -26,6 +26,7 @@ function el(tag, props = {}, children = []) {
   return node
 }
 const count = n => n.toLocaleString('en-US')
+const bits = hex => el('code', { text: hex })
 const percent = (part, whole) => `${(100 * part / whole).toFixed(2)}%`
 // Never ✕: that is the page's mark for a tampered run. '?' is what the page uses when it cannot say.
 const marked = (mark, text) => el('p', {}, [el('span', { class: 'icon', 'aria-hidden': 'true', text: mark }), text])
@@ -142,7 +143,13 @@ function render(container, data) {
         builds: { simd: build(true), scalar: build(false) },
         model: { ...model, url: new URL(model.url, document.baseURI).href },
         module: { url: new URL('../wasm/blood_grammar.wasm', HERE).href, sha256: args.grammar_wasm_sha256 },
-      }, ({ loaded: got, total }) => {
+      }, ({ loaded: got, total, opening }) => {
+        if (signal.aborted) return
+        if (opening) {
+          progress.hidden = true
+          status.textContent = 'Opening the model and checking it…'
+          return
+        }
         if (got === undefined) return
         progress.hidden = false
         progress.value = got / total
@@ -152,10 +159,11 @@ function render(container, data) {
       loaded = true
       const waiting = document.activeElement === loadButton
       loadButton.hidden = true
-      status.textContent = '✓ Model and grammar module loaded. Press Re-run on any row.'
-      if (!selftest) status.textContent += ' This browser does the maths differently from the one that made these rows, so results here can differ.'
+      let done = 'Model and grammar module loaded. Press Re-run on any row.'
+      if (!selftest) done += ' This browser does the maths differently from the one that made these rows, so results here can differ.'
+      status.replaceChildren(el('span', { class: 'icon', 'aria-hidden': 'true', text: '✓' }), done)
       if (waiting) status.focus()
-      announce(status.textContent)
+      announce(done)
     } catch (error) {
       const cancelled = error.code === 'cancelled'
       loadButton.textContent = cancelled ? loadLabel : `Try again: 92 MB model + ${GRAMMAR_MB} grammar module`
@@ -184,7 +192,7 @@ function render(container, data) {
         try {
           const result = await engine.call(op, { row: recorded }, ({ steps }) => { line.textContent = `Running in your tab… step ${steps}` })
           const { same, lines } = judge(result)
-          out.replaceChildren(marked(same ? '✓' : '?', lines[0]), ...lines.slice(1).map(text => el('p', { text })))
+          out.replaceChildren(marked(same ? '✓' : '?', lines[0]), ...lines.slice(1).map(line => el('p', {}, [line].flat())))
           announce(`${name}: ${lines[0]}`)
         } catch (error) {
           stopped = ['engine_stopped', 'not_loaded', 'wasm_failed'].includes(error.code)
@@ -219,7 +227,7 @@ function render(container, data) {
     return {
       same,
       lines: same ? ['Same result: your tab got both scores, bit for bit.']
-        : [`Different result here: your tab got ${score(good_lp)} and ${score(bad_lp)}.`, `Bits here ${good_lp} ${bad_lp}; in the file ${r.good_lp} ${r.bad_lp}.`],
+        : [`Different result here: your tab got ${score(good_lp)} and ${score(bad_lp)}.`, ['Bits here ', bits(good_lp), ' ', bits(bad_lp), '; in the file ', bits(r.good_lp), ' ', bits(r.bad_lp), '.']],
     }
   })
 
@@ -258,12 +266,12 @@ function render(container, data) {
     el('h2', { text: 'Filling in function arguments (BFCL)' }),
     el('p', { text: `All arguments right, of ${args.items}: the model alone ${args.free_right}; with Blood's grammar module ${args.grammar_right}; a copying rule with no model ${args.copy_rule_right}.` }),
     el('h2', { text: 'Read these with the numbers' }),
-    el('ul', {}, [
+    el('div', { class: 'panel' }, [
       `${wrong} of the ${args.grammar_valid} valid answers are wrong.`,
       `Every answer the grammar module finishes is valid JSON, guaranteed by construction, so that is not the result. ${args.grammar_valid} of ${args.items} finished; ${cut} hit the ${MAX_NEW}-token limit before the JSON closed.`,
       'This is not an official score. The items are a seeded sample and the argument scorer is our own.',
       'At choosing a tool name, this small model loses to a bag-of-words rule (75.0% against 90.5%).',
-    ].map(text => el('li', { text }))),
+    ].map(text => el('p', { text }))),
     el('div', { class: 'actions' }, [loadButton]),
     status,
     progress,

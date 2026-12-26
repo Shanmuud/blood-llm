@@ -224,6 +224,7 @@ function serve(scope) {
     const cached = await store('readonly', s => s.get(model.sha256))
     if (signal.aborted) fail('cancelled')
     if (cached) {
+      post({ opening: true })
       const bytes = new Uint8Array(cached.bytes), result = open(wasm, bytes, model)
       opened = result.engine
       if (!opened) {
@@ -233,6 +234,7 @@ function serve(scope) {
     }
     if (!opened) {
       const bytes = await fetchBytes(model.url, signal, loaded => post({ loaded, total: model.bytes }))
+      post({ opening: true })
       const result = open(wasm, bytes, model)
       opened = result.engine
       if (!opened && !(result.error && await isModel(bytes, model))) fail('model_hash')

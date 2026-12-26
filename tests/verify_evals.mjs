@@ -244,12 +244,29 @@ if (!FAST) {
   }
 
   const drawer = page => page.locator('#receipts')
+  const takenOver = page => page.locator('#label', { hasText: 'Re-run live in your tab' }).waitFor({ timeout: 60000 })
   const heavy = requests => requests.filter(u => HEAVY.test(u))
   const openDrawer = async page => {
     await page.locator('#receipts-drawer > summary').click()
     await drawer(page).getByText('This is not an official score').waitFor()
   }
   const loadButton = page => drawer(page).getByRole('button', { name: /grammar module/ })
+  /** Keeps every text the load status shows, and whether the progress bar was up with it. */
+  const watchStatus = page => page.evaluate(() => {
+    const bar = document.querySelector('#receipts progress')
+    globalThis.__phases = []
+    new MutationObserver(() => globalThis.__phases.push([bar.previousElementSibling.textContent, !bar.hidden])).observe(bar.parentElement, { childList: true, characterData: true, subtree: true, attributes: true })
+  })
+  const assertLoadShown = async (page, { downloaded }) => {
+    const phases = await page.evaluate(() => globalThis.__phases)
+    const opening = phases.findIndex(([text]) => text.startsWith('Opening the model and checking it'))
+    assert.ok(opening >= 0, 'says it is opening the model')
+    assert.ok(!phases[opening][1], 'no full progress bar while opening')
+    assert.equal(phases.some(([text]) => text.startsWith('Downloading')), downloaded)
+    assert.equal(phases.some(([, bar]) => bar), downloaded, 'the progress bar is for a download only')
+    assert.equal(await drawer(page).locator('[aria-hidden="true"]', { hasText: '✓' }).first().textContent(), '✓', 'the tick is decoration')
+    assert.doesNotMatch(await page.locator('#announce').textContent(), /✓/)
+  }
   const loadModel = async page => {
     await loadButton(page).click()
     await drawer(page).getByText('Model and grammar module loaded').waitFor({ timeout: 90000 })
@@ -310,6 +327,10 @@ if (!FAST) {
     assert.doesNotMatch(text, ACCUSING)
     assert.equal(await page.locator('#receipts [role=status], #receipts [aria-live]').count(), 0, 'the page has one live region')
     assert.match(await loadButton(page).innerText(), /92 MB.*1\.4 MB/s, 'the button states the sizes')
+    // Each caveat starts one --s3 inside its box (plus the 1px border): no browser list indent, no marker on the edge.
+    const caveatIndent = await drawer(page).getByText(/valid answers are wrong/).evaluate(e => e.getBoundingClientRect().left - e.closest('.panel').getBoundingClientRect().left)
+    assert.equal(Math.round(caveatIndent), 17)
+    assert.equal(await drawer(page).locator('li').count(), 0)
     assert.equal(Math.round(fs.statSync(WASM).size / 1e5) / 10, 1.4, 'the stated grammar size')
     const blimpRows = await rowsOf(page, 'blimp'), argRows = await rowsOf(page, 'args')
     assert.equal(await blimpRows.count(), 201)
@@ -320,8 +341,11 @@ if (!FAST) {
   })
 
   scenarios['after the click: one BLiMP row and one argument row re-run to the same result'] = () => on({}, async (page, { requests }) => {
+    await takenOver(page) // it shares the live region
     await openDrawer(page)
+    await watchStatus(page)
     await loadModel(page)
+    await assertLoadShown(page, { downloaded: true })
     assert.ok(requests.some(u => u.endsWith('blood_grammar.wasm')), 'the grammar module')
     assert.ok(hits > 0, 'the model')
     const blimp = (await rowsOf(page, 'blimp')).first()
@@ -335,8 +359,11 @@ if (!FAST) {
     const before = hits
     await page.reload()
     await page.locator('#receipts-drawer:not([hidden])').waitFor()
+    await takenOver(page)
     await openDrawer(page)
+    await watchStatus(page)
     await loadModel(page)
+    await assertLoadShown(page, { downloaded: false })
     assert.equal(hits, before, 'cached')
   })
 
@@ -349,6 +376,7 @@ if (!FAST) {
       const first = (await rowsOf(page, 'blimp')).first()
       assert.match(await rerun(first), /Different result here/)
       assert.match(await first.locator('p', { hasText: 'Different result here' }).innerText(), /^\?/, 'the mark for "we cannot say", not a cross')
+      assert.match(await first.getByText(/^Bits here/).locator('code').first().evaluate(e => getComputedStyle(e).fontFamily), /mono/i, 'score bits in mono')
       assert.doesNotMatch(await drawer(page).innerText(), ACCUSING)
       assert.doesNotMatch(await page.locator('#announce').textContent(), ACCUSING)
       const red = await page.evaluate(() => [...document.querySelectorAll('#receipts *')].some(e => getComputedStyle(e).color === 'rgb(255, 154, 139)'))
@@ -424,7 +452,6 @@ if (!FAST) {
 
   // ---- the load path: what can go wrong between the click and the first re-run ----
 
-  const takenOver = page => page.locator('#label', { hasText: 'Re-run live in your tab' }).waitFor({ timeout: 60000 })
   const script = (file, find, replace) => {
     const source = fs.readFileSync(file, 'utf8')
     assert.ok(source.includes(find), `${file} no longer has: ${find}`)
