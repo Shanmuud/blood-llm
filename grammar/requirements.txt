@@ -1,0 +1,2 @@
+# Only grammar/make_receipts.mjs needs this, for the BLiMP word-frequency baseline. The page and the tests do not.
+wordfreq==3.1.1
