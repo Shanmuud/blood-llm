@@ -148,10 +148,47 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   /** Call inside queue(). Loading replaces the model in use. */
   async function use(id) {
     if (loaded?.model_id !== id) {
+      const before = loaded, born = cancels
       loaded = null
-      loaded = await engine.load(modelFor(id).key)
+      try {
+        loaded = await engine.load(modelFor(id).key)
+      } catch (error) {
+        loaded = before // a cancelled or failed download keeps the old model
+        throw error
+      }
+      if (born !== cancels) throw Object.assign(new Error('cancelled'), { code: 'cancelled' })
     }
     if (!loaded.selftest_ok) throw Object.assign(new Error('self-test failed'), { code: 'selftest' })
+  }
+  /** Call inside queue(). If the worker turns out not to hold the model after all, forget it, so it is loaded again. */
+  async function withModel(id, job) {
+    await use(id)
+    try {
+      return await job()
+    } catch (error) {
+      if (error?.code === 'not_loaded') loaded = null
+      throw error
+    }
+  }
+
+  // Only the takeover and a click that states the size may download. These two keep that promise for the screens.
+  /** True when using this model would mean downloading it. The 1 MB model is part of the page. */
+  const absent = async model => loaded?.model_id !== model.model_id && model.model_id !== 1 && !(await engine.isCached(model.key))
+  /** Puts the one button that states the size in a screen's own line. Nothing starts until it is pressed. */
+  function needsClick(slot, id, go, ...more) {
+    const size = megabytes(modelFor(id).bytes), text = `This story needs a ${size} model`
+    const get = button(`Download ${size}`, go)
+    slot.replaceChildren(el('span', { text }), ' ', get, ' ', ...more)
+    slot.scrollIntoView({ block: 'nearest' })
+    announce(text)
+    get.focus()
+  }
+  /** What a job on model `id` is doing: names the size while it is being loaded, and follows the download. */
+  function progressNote(id, doing) {
+    const note = el('span', { text: loaded?.model_id === id ? doing : `Getting the ${megabytes(modelFor(id).bytes)} model…` })
+    const report = ({ loaded: done, total }) => { note.textContent = done < total ? `Getting the model: ${megabytes(done)} of ${megabytes(total)}` : doing }
+    onProgress = report
+    return { note, finished: () => { if (onProgress === report) onProgress = null } } // a newer job's handler is not ours to clear
   }
   // Jobs a screen started, not yet settled. The takeover is not one: it belongs to the whole visit.
   const owned = new Set()
@@ -292,7 +329,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       type: 'button', 'data-key': model.key, 'aria-pressed': String(model.model_id === play.modelId),
       text: `${model.label} · ${megabytes(model.bytes)}`,
       onclick: event => {
-        if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, modelStatus, event.currentTarget)
+        if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, modelStatus, event.currentTarget, true)
         else if (writing) { // back to the model in use: drop the one on its way
           requests++
           writing = false
@@ -341,7 +378,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (held) next?.focus()
     for (const word of main.querySelectorAll('.word[aria-expanded="true"]')) word.setAttribute('aria-expanded', 'false')
   }
-  async function openChoices(source, word, origin, section) {
+  async function openChoices(source, word, origin, section, sized = false) {
     const mine = ++choosing, name = bare(word.text), position = word.start - source.receipt.prompt_ids.length
     const close = () => {
       choosing++
@@ -363,19 +400,32 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       return
     }
     if (owned.size) cancel() // a version still growing is dropped for this newer tap
-    let choices
-    try {
-      choices = await task(async () => {
-        await use(source.receipt.model_id)
-        return engine.forkChoices(source, position)
-      })
-    } catch (error) {
-      if (mine !== choosing || !box.isConnected) return
-      box.replaceChildren(el('p', { text: problem(error) }), actions(button('Close', close)))
-      announce(problem(error))
+    const id = source.receipt.model_id, stale = () => mine !== choosing || !box.isConnected
+    if (!sized && await absent(modelFor(id))) {
+      if (!stale()) needsClick(box, id, () => openChoices(source, word, origin, section, true), button('Close', close))
       return
     }
-    if (mine !== choosing || !box.isConnected) return
+    if (stale()) return
+    const progress = progressNote(id, `Finding other words for '${name}'…`)
+    if (loaded?.model_id !== id) {
+      const stop = button('Cancel', cancel)
+      box.replaceChildren(progress.note, ' ', stop)
+      stop.focus()
+    }
+    let choices
+    try {
+      choices = await task(() => withModel(id, () => engine.forkChoices(source, position)))
+    } catch (error) {
+      if (stale()) return
+      const done = button('Close', close)
+      box.replaceChildren(el('p', { text: problem(error) }), actions(done))
+      announce(problem(error))
+      done.focus()
+      return
+    } finally {
+      progress.finished()
+    }
+    if (stale()) return
     const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box, close) },
       el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) })))
     const intro = options.length ? `Instead of '${name}':` : 'No other word fits here. Try another one.'
@@ -384,17 +434,19 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     box.querySelector('button').focus()
   }
 
-  async function fork(source, position, choice, box, close) {
+  async function fork(source, position, choice, box, close, sized = false) {
     const forks = [...source.receipt.forks.filter(([at]) => at < position), [position, choice.token]]
-    const { text, seed, temp_centi, n_gen } = play, mine = turn
-    const stop = button('Cancel', cancel)
-    box.replaceChildren(el('p', { text: 'Growing your version…' }), actions(stop))
+    const { text, seed, temp_centi, n_gen } = play, mine = turn, id = source.receipt.model_id
+    if (!sized && await absent(modelFor(id))) {
+      if (mine === turn && box.isConnected) needsClick(box, id, () => fork(source, position, choice, box, close, true), button('Close', close))
+      return
+    }
+    if (mine !== turn || !box.isConnected) return
+    const stop = button('Cancel', cancel), progress = progressNote(id, 'Growing your version…')
+    box.replaceChildren(progress.note, ' ', stop)
     stop.focus()
     try {
-      const next = await task(async () => {
-        await use(source.receipt.model_id)
-        return engine.story({ text, seed, temp_centi, n_gen, forks })
-      })
+      const next = await task(() => withModel(id, () => engine.story({ text, seed, temp_centi, n_gen, forks })))
       if (mine !== turn || !box.isConnected) return
       play.fork = next
       playScreen({ focus: false })
@@ -407,12 +459,14 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       const done = button('Close', close)
       box.replaceChildren(el('p', { text: problem(error) }), actions(done))
       done.focus()
+    } finally {
+      progress.finished()
     }
   }
 
   let requests = 0, writing = false
-  /** A new story from typed text, on this model or another. A bigger model is downloaded only from here: a click. */
-  async function newStory(text, modelId, status, origin) {
+  /** A new story from typed text, on this model or another. sized: the control pressed already stated the model's size. */
+  async function newStory(text, modelId, status, origin, sized = false) {
     if (owned.size) cancel() // only the latest request may win: a story or a fork still on its way is dropped
     closeChoices(origin)
     // WebKit drops focus to the body when a button is pressed: put it on the control that was used.
@@ -422,19 +476,21 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const latest = () => request === requests && mine === turn
     const model = modelFor(modelId)
     const seed = rng.getRandomValues(new Uint32Array(1))[0]
-    const getting = `Getting the ${megabytes(model.bytes)} model…`
-    const note = el('span', { text: loaded?.model_id === modelId ? 'Writing your story…' : getting })
     for (const line of main.querySelectorAll('#own-status, #model-status')) line.replaceChildren()
-    status.replaceChildren(note, ' ', button('Cancel', cancel))
+    if (!sized && await absent(model)) {
+      if (latest()) {
+        writing = false
+        needsClick(status, modelId, () => newStory(text, modelId, status, origin, true))
+      }
+      return
+    }
+    if (!latest()) return
+    const progress = progressNote(modelId, 'Writing your story…')
+    status.replaceChildren(progress.note, ' ', button('Cancel', cancel))
     status.scrollIntoView({ block: 'nearest' })
-    announce(note.textContent)
-    const report = ({ loaded: done, total }) => { note.textContent = done < total ? `Getting the model: ${megabytes(done)} of ${megabytes(total)}` : 'Writing your story…' }
-    onProgress = report
+    announce(progress.note.textContent)
     try {
-      const next = await task(async () => {
-        await use(modelId)
-        return engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })
-      })
+      const next = await task(() => withModel(modelId, () => engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })))
       if (!latest()) return
       play = { story: next, text, seed, temp_centi: 80, n_gen: model.story_tokens, modelId, fork: null }
       playScreen()
@@ -448,7 +504,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       if (held) origin?.focus()
     } finally {
       if (request === requests) writing = false
-      if (onProgress === report) onProgress = null // a newer job's handler is not ours to clear
+      progress.finished()
     }
   }
 
@@ -475,19 +531,23 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   }
 
   /** Both choices show the same progress, the same preview and the same kind of link. */
-  async function makeLink(source, hide, status, origin) {
-    const mine = turn
+  async function makeLink(source, hide, status, origin, sized = false) {
+    const mine = turn, id = source.receipt.model_id
     const choices = main.querySelectorAll('.pair button')
     for (const b of choices) b.disabled = true
-    const stop = button('Cancel', cancel)
-    status.replaceChildren(el('span', { text: 'Making your link…' }), ' ', stop)
+    if (!sized && await absent(modelFor(id))) {
+      if (mine !== turn) return
+      for (const b of choices) b.disabled = false
+      needsClick(status, id, () => makeLink(source, hide, status, origin, true))
+      return
+    }
+    if (mine !== turn) return
+    const stop = button('Cancel', cancel), progress = progressNote(id, 'Making your link…')
+    status.replaceChildren(progress.note, ' ', stop)
     stop.focus()
-    announce('Making your link…')
+    announce(progress.note.textContent)
     try {
-      const { fragment } = await task(async () => {
-        await use(source.receipt.model_id)
-        return engine.link(hide ? (await engine.lie(source)).story : source)
-      })
+      const { fragment } = await task(() => withModel(id, async () => engine.link(hide ? (await engine.lie(source)).story : source)))
       if (mine === turn) linkScreen(source, fragment)
     } catch (error) {
       if (mine !== turn) return
@@ -495,6 +555,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       status.textContent = problem(error)
       announce(problem(error))
       origin.focus()
+    } finally {
+      progress.finished()
     }
   }
 
@@ -536,7 +598,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   /** The only way on to a check: a model that is not here yet always goes through the button that states its size. */
   async function offer(hash, link, next) {
     const mine = turn, model = link && modelFor(link.model_id)
-    const missing = !!model && model.model_id !== 1 && !(await engine.isCached(model.key))
+    const missing = !!model && await absent(model)
     if (mine !== turn) return
     if (missing) askDownload(hash, link, model)
     else next(hash, link)
@@ -581,7 +643,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         try {
           return await engine.check(hash)
         } catch (error) {
-          if (error.code !== 'not_loaded' || loaded) throw error
+          if (error.code !== 'not_loaded') throw error
+          const held = loaded
+          loaded = null // the worker does not hold what we thought it did
+          if (held && model) throw error // "Try again" goes back through the size button
           await use(manifest.models[0].model_id)
           return engine.check(hash)
         }

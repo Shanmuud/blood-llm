@@ -663,9 +663,12 @@ scenarios['leaving a screen cancels the job it started'] = async () => {
     await page.locator('#model-status button').waitFor()
     await button(page, 'Dare a friend').click()
     assert.ok(await cancels(page) >= 1, 'the download was left running')
-    await set(page, { loadDelay: 0 })
+    // The delay stays long: the old model is still there, so nothing may be loaded again.
+    const loads = (await calls(page, 'load')).length
     await button(page, 'Send it honest').click()
     await headline(page, 'Your link is ready')
+    assert.equal((await calls(page, 'load')).length, loads, 'a cancelled switch must not forget the model in use')
+    await set(page, { loadDelay: 0 })
 
     await button(page, 'Back to the story').click()
     await button(page, 'Dare a friend').click()
@@ -720,6 +723,65 @@ scenarios['nothing queues unseen behind another job on the play screen'] = async
     await page.locator('#choices').getByText('Your new story is on its way.').waitFor()
     assert.equal((await calls(page, 'forkChoices')).length, asked)
     await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
+  })
+}
+
+// A 15M story on screen, then a friend's 260K link takes the engine over, then back to the story.
+async function backToA15MStory(page) {
+  await toPlay(page)
+  await page.locator('.models button').nth(1).click()
+  await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
+  await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
+  await button(page, 'Check it').click()
+  await button(page, 'Dare someone back').click()
+  await button(page, 'Back to the story').click()
+  await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
+}
+const loadsOf = (page, key) => calls(page, 'load').then(all => all.filter(k => k === key).length)
+
+scenarios['an uncached model is never fetched again without a click that states its size'] = async () => {
+  const park = page => page.locator('.story button.word', { hasText: 'park' })
+  await on({}, async page => {
+    await backToA15MStory(page)
+    const before = await loadsOf(page, 'stories15M-q4_0')
+    await park(page).click()
+    await page.locator('#choices').getByText('This story needs a 19 MB model').waitFor()
+    await page.locator('#own-text').fill('Tom had a dog')
+    await button(page, 'Start').click()
+    await page.locator('#own-status').getByText('This story needs a 19 MB model').waitFor()
+    await button(page, 'Dare a friend').click()
+    await button(page, 'Send it honest').click()
+    await page.locator('#dare-status').getByText('This story needs a 19 MB model').waitFor()
+    assert.equal(await loadsOf(page, 'stories15M-q4_0'), before, 'downloaded without the size click')
+    await page.locator('#dare-status').getByRole('button', { name: 'Download 19 MB' }).click()
+    await headline(page, 'Your link is ready')
+    assert.equal(await loadsOf(page, 'stories15M-q4_0'), before + 1)
+  })
+}
+
+scenarios['a cached model reloads with its size and progress on screen'] = async () => {
+  await on({ fake: { cached: ['stories260K', 'stories15M-q4_0'] } }, async page => {
+    await backToA15MStory(page)
+    await set(page, { loadDelay: 600 })
+    await page.locator('.story button.word', { hasText: 'park' }).click()
+    await page.locator('#choices').getByText(/19 MB/).waitFor()
+    await page.locator('#choices').getByRole('button', { name: 'Cancel' }).waitFor()
+    await page.locator('button.choice').first().waitFor()
+  })
+}
+
+scenarios['a model the worker no longer holds is loaded again on the next tap'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const park = page.locator('.story button.word', { hasText: 'park' })
+    await set(page, { errors: { forkChoices: 'not_loaded' } })
+    await park.click()
+    await button(page, 'Close').click()
+    const loads = (await calls(page, 'load')).length
+    await set(page, { errors: {} })
+    await park.click()
+    await page.locator('button.choice').first().waitFor()
+    assert.equal((await calls(page, 'load')).length, loads + 1)
   })
 }
 
