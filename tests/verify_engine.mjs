@@ -450,7 +450,7 @@ for (const [b, f] of Object.entries(BUILDS)) {
   const same = committed.equals(wasmBytes[b])
   console.log(`note  ${f} on ${process.platform}-${process.arch}: ${same ? 'bytes equal the committed file' : 'BYTES DIFFER from the committed file (a note, not a failure)'}`)
   // The rebuilt file has passed or failed above; the committed one is what visitors run.
-  if (!same && !FAST) for (const m of MODELS.slice(0, 2)) wasmGoldens('committed ' + b, committed, m)
+  if (!same && !FAST) for (const m of MODELS.filter(m => buildsFor(m).includes(b))) wasmGoldens('committed ' + b, committed, m)
 }
 
 console.log(failed ? `${failed} check(s) FAILED` : 'engine checks passed')

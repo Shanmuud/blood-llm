@@ -8,11 +8,7 @@ node script/fetch_models.mjs
 before=$(cat web/wasm/*.wasm web/wasm/manifest.json | cksum)
 (cd eng && blood pkg fetch && blood test && blood check && blood lint)
 bash script/build_wasm.sh
-if [ "$before" = "$(cat web/wasm/*.wasm web/wasm/manifest.json | cksum)" ]; then
-  echo "[test] note: the rebuilt web/wasm bytes equal the files that were there"
-else
-  echo "[test] note: web/wasm changed; commit it if eng/ changed"
-fi
+[ "$before" = "$(cat web/wasm/*.wasm web/wasm/manifest.json | cksum)" ] || echo "[test] note: web/wasm changed; commit it if eng/ changed"
 # Native replayer and shared library: the first is compared with WASM, both go through the gate.
 case "$(uname -s)" in Darwin) exe=bl lib=native.dylib ;; Linux) exe=bl lib=native.so ;; *) exe=bl.exe lib=native.dll ;; esac
 (
