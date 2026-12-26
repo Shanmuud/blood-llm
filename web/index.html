@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Two AI stories, same words. One model has a single flipped bit. Your browser tab re-runs it and finds out.">
+<meta name="color-scheme" content="light dark">
+<title>One Bit Liar</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="styles.css">
+<link rel="modulepreload" href="js/app.js">
+<link rel="modulepreload" href="js/receipt.js">
+<link rel="preload" href="data/recorded-demo.json" as="fetch" crossorigin>
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<main id="app">
+  <h1 id="headline" tabindex="-1">One of these AIs was tampered with. Tap the liar.</h1>
+  <noscript><p>This page needs JavaScript: your browser tab does the checking itself.</p></noscript>
+</main>
+<p id="announce" class="sr-only" aria-live="polite"></p>
+<details id="receipts-drawer" hidden>
+  <summary>More receipts</summary>
+  <div id="receipts"></div>
+</details>
+<footer>
+  <h2>Credits</h2>
+  <ul>
+    <li><a href="https://arxiv.org/abs/2612.14014" rel="noreferrer">BitExact LLM (arXiv 2612.14014)</a>: receipts and layer search came first.</li>
+    <li><a href="https://arxiv.org/abs/2502.19405" rel="noreferrer">Verde (arXiv 2502.19405)</a>: the search idea.</li>
+    <li><a href="https://github.com/elberacasa/llama.blood" rel="noreferrer">elberacasa/llama.blood</a>: a Blood engine that is also bit-identical in our x86 test.</li>
+    <li><a href="https://huggingface.co/karpathy/tinyllamas" rel="noreferrer">karpathy/tinyllamas</a> (MIT) and <a href="https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct" rel="noreferrer">SmolLM2</a> (Apache-2.0): the models.</li>
+    <li><a href="https://github.com/anomalyco/blood" rel="noreferrer">Blood</a>: the language the engine is written in.</li>
+  </ul>
+  <p>It re-runs small models. It cannot say whether a story is true, or who sent it.</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,574 @@
+// ONE BIT LIAR, the page (PLAN.md 5.5 and 7.3). Every node is built with createElement and filled as text.
+// Only a verdict with code 'tamper_detected' is ever worded or coloured as a lie.
+import { decodeFragment } from './receipt.js'
+
+const LIVE = 'Re-run live in your tab ✓'
+const RECORDED = 'Recorded round'
+const QUESTION = 'One of these AIs was tampered with. Tap the liar.'
+const OFF = 'This browser can’t run the live parts, so this round stays recorded.'
+const STARTING = 'Starting the model…'
+const HONEST = 'Honest. Your tab got the same numbers at every step.'
+const NEUTRAL = 'Something went wrong here. Try again.'
+const NO_JUDGE = 'We can’t judge this link.'
+const DAMAGED = 'This link is damaged. Ask for it again.'
+const PROVES = 'Your tab ran the same model with the same words and compared every number. A match means this exact story came from this exact model. It does not mean the story is true, and it does not say who sent it.'
+const ENGINE_ERRORS = {
+  bad_text: 'This model only takes plain English letters, numbers and punctuation.',
+  no_effect: 'This story is hard to fake. Try another one.',
+  too_long: 'That is too long for this model. Try fewer words.',
+  busy: 'One thing at a time. Wait a moment and try again.',
+  model_fetch: 'The model didn’t download. Try again.',
+  model_hash: 'The model didn’t download correctly. Try again.',
+  cancelled: 'Cancelled.',
+}
+
+const problem = error => ENGINE_ERRORS[error?.code] ?? NEUTRAL
+const megabytes = bytes => `${Math.round(bytes / 1e6)} MB`
+const percent = p => p < 0.005 ? '<1%' : `${Math.round(p * 100)}%`
+const textOf = words => words.map(w => w.text).join('')
+const bare = text => text.trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '') || text.trim()
+const wordAt = (words, step) => {
+  const word = step === null || step === undefined ? undefined : words?.find(w => w.start <= step && step < w.end)
+  return word && bare(word.text)
+}
+const notAVerdict = (code, reason) => ({ code, reason, step: null, layer: null, cause: null, comparisons: 0, probes: [] })
+
+/** The headline for a verdict: PLAN.md table 5.2. Anything unrecognised reads as "can't judge", never as a lie. */
+function headlineFor({ code, reason, cause, step }, { words, sameWords }) {
+  if (code === 'verified') return HONEST
+  if (code === 'tamper_detected') {
+    if (cause === 'forced_word' || reason === 'forced_word') {
+      const word = wordAt(words, step)
+      return word ? `Caught. The AI didn’t choose this word: “${word}”.` : 'Caught. The numbers don’t match.'
+    }
+    return sameWords ? 'Same words. Different AI.' : 'Caught. The numbers don’t match.'
+  }
+  if (code === 'malformed_receipt') return reason === 'trace_contradiction' ? 'This link contradicts itself. We can’t judge it.' : DAMAGED
+  if (code === 'incompatible_engine_version') {
+    const why = {
+      receipt_version: 'This link needs a newer page. Reload and try again.',
+      abi: 'Made with a different engine version. We can’t judge it.',
+      scoring_mode: 'Made with a different engine version. We can’t judge it.',
+      selftest: 'This browser does the maths differently, so it can’t judge.',
+      unknown_engine: 'Made with an engine we don’t know. We can’t judge it.',
+    }
+    return why[reason] ?? NO_JUDGE
+  }
+  if (code === 'unsupported_model') {
+    return { unknown_id: 'This link uses a model this page doesn’t have.', file_hash: 'The model didn’t download correctly. Try again.' }[reason] ?? NO_JUDGE
+  }
+  return NEUTRAL
+}
+
+/** Where it broke. A null layer names only the word; a null step names nothing. */
+function whereLine({ step, layer }, words, layers) {
+  const word = wordAt(words, step)
+  if (!word) return 'The numbers don’t match.'
+  return `First word affected: ‘${word}’` + (layer === null || layer === undefined ? '.' : `, layer ${layer + 1} of ${layers}.`)
+}
+
+export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json', rng = globalThis.crypto } = {}) {
+  const view = root.defaultView
+  const main = root.getElementById('app'), announcer = root.getElementById('announce')
+  const app = { state: 'guess', ready: null }
+
+  // ---- DOM ---------------------------------------------------------------------------------------------------
+  function el(tag, props = {}, ...children) {
+    const node = root.createElement(tag)
+    for (const [key, value] of Object.entries(props)) {
+      if (value === undefined || value === null || value === false) continue
+      if (key === 'class') node.className = value
+      else if (key === 'text') node.textContent = value
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value)
+      else node.setAttribute(key, value === true ? '' : value)
+    }
+    node.append(...children.filter(child => child !== undefined && child !== null && child !== false))
+    return node
+  }
+  const button = (text, onclick, cls) => el('button', { type: 'button', class: cls, text, onclick })
+  const actions = (...children) => el('div', { class: 'actions' }, ...children)
+  const panel = (label, ...children) => el('div', { class: 'panel' }, label && el('p', { class: 'chip', text: label }), ...children)
+  const announce = text => { announcer.textContent = text }
+
+  /** A story as text. render(word, body) may return the node for one word. */
+  function story(words, { tag = 'p', cls = 'story', render } = {}) {
+    const node = el(tag, { class: cls })
+    let atStart = true // the tokenizer puts a space before the first word
+    for (const word of words) {
+      const lead = word.text.match(/^\s*/)[0], body = word.text.slice(lead.length)
+      if (!body) { if (!atStart) node.append(word.text); continue }
+      node.append(atStart ? '' : lead, render?.(word, body) ?? el('span', { 'data-start': word.start, text: body }))
+      atStart = false
+    }
+    return node
+  }
+  const marked = (words, step) => story(words, {
+    render: (word, body) => word.start <= step && step < word.end ? el('span', { 'data-start': word.start }, el('mark', { text: body })) : null,
+  })
+
+  let turn = 0, painted = false
+  /** Replaces the screen, and moves focus to its headline. Returns a test for "is this screen still up?". */
+  function show(state, title, children, { tone = '', icon, focus = true } = {}) {
+    const mine = ++turn
+    app.state = state
+    const heading = el('h1', { id: 'headline', tabindex: '-1' }, icon && el('span', { class: 'icon', 'aria-hidden': 'true', text: icon }), title)
+    main.className = tone
+    main.replaceChildren(heading, ...children.filter(Boolean))
+    if (painted && focus) heading.focus()
+    painted = true
+    return () => mine === turn
+  }
+
+  // ---- engine: one worker, one job at a time -----------------------------------------------------------------
+  let engine = null, manifest = null, loaded = null, started = null, chain = Promise.resolve()
+  let onToken = null, onProgress = null
+  const queue = job => {
+    const run = chain.then(job)
+    chain = run.catch(() => {})
+    return run
+  }
+  const startEngine = () => started ??= (async () => {
+    const Client = EngineClient ?? (await import('./worker-engine.js')).EngineClient
+    engine = new Client()
+    engine.on('token', event => onToken?.(event))
+    engine.on('progress', event => onProgress?.(event))
+    manifest = await engine.manifest()
+  })()
+  const modelFor = id => manifest?.models.find(m => m.model_id === id)
+  /** Call inside queue(). Loading replaces the model in use. */
+  async function use(id) {
+    if (loaded?.model_id !== id) {
+      loaded = null
+      loaded = await engine.load(modelFor(id).key)
+    }
+    if (!loaded.selftest_ok) throw Object.assign(new Error('self-test failed'), { code: 'selftest' })
+  }
+  const cancel = () => engine?.cancel()
+
+  // ---- the recorded round, and the takeover that re-runs it live ----------------------------------------------
+  let demo = null, demoRequest = null
+  const getDemo = () => demoRequest ??= fetch(new URL(demoUrl, root.baseURI)).then(async response => {
+    if (!response.ok) throw new Error(`recorded round: ${response.status}`)
+    return demo = await response.json()
+  })
+
+  const live = { status: 'pending', story: null, run: null }
+  function takeover() {
+    return live.run ??= (async () => {
+      try {
+        await getDemo()
+        await startEngine()
+        const recipe = demo.recipe
+        const replay = await queue(async () => {
+          await use(demo.model_id)
+          return engine.story({ text: recipe.text, seed: recipe.seed, temp_centi: recipe.temp_centi, n_gen: recipe.n_gen, forks: recipe.forks })
+        })
+        if (replay.receipt.final !== demo.honest.final) throw new Error('the live run differs from the recording')
+        Object.assign(live, { status: 'ok', story: replay })
+      } catch (error) {
+        if (error?.code === 'cancelled') { live.run = null; return }
+        live.status = 'off'
+      }
+      // Only the label changes: nothing moves and nothing reloads.
+      const label = root.getElementById('label'), note = root.getElementById('live-note')
+      if (label && live.status === 'ok') { label.textContent = LIVE; announce(LIVE) }
+      if (note) note.hidden = live.status !== 'off'
+    })()
+  }
+
+  // ---- 1. guess -----------------------------------------------------------------------------------------------
+  let liarSide = null
+  function guessScreen() {
+    liarSide ??= rng.getRandomValues(new Uint8Array(1))[0] & 1
+    const card = side => el('button', { type: 'button', class: 'card', 'data-card': side, onclick: () => revealScreen(side) },
+      el('span', { class: 'card-name', text: side ? 'Story B' : 'Story A' }),
+      story(demo.words, { tag: 'span' }))
+    show('guess', QUESTION, [
+      el('p', { id: 'label', class: 'chip', text: live.status === 'ok' ? LIVE : RECORDED }),
+      el('div', { class: 'cards' }, card(0), card(1)),
+      el('p', { id: 'live-note', class: 'muted', hidden: live.status !== 'off', text: OFF }),
+    ])
+  }
+
+  // ---- 2. reveal: the recorded binary search, probe by probe --------------------------------------------------
+  function revealScreen(picked) {
+    const verdict = demo.verdict, accused = verdict.code === 'tamper_detected'
+    const words = story(demo.words), result = el('div', { id: 'result' })
+    const title = headlineFor(verdict, { words: demo.words, sameWords: true })
+    const current = show('reveal', title, [panel('The tampered AI’s story', words), result], { tone: accused ? 'lie' : '' })
+    const spans = [...words.querySelectorAll('[data-start]')].map(node => ({ node, ...demo.words.find(w => w.start === Number(node.dataset.start)) }))
+    const width = demo.layers + 1 // links per step in the recorded trace
+
+    function finish() {
+      for (const { node, start, end } of spans) {
+        node.className = ''
+        if (accused && start <= verdict.step && verdict.step < end) node.replaceChildren(el('mark', { text: node.textContent }))
+      }
+      const lines = [
+        whereLine(verdict, demo.words, demo.layers),
+        `Found in ${verdict.comparisons} comparisons.`,
+        picked === liarSide ? 'You tapped the tampered one. Good eye.' : 'You tapped the honest one. The other was tampered with.',
+      ]
+      result.append(...lines.map(text => el('p', { text })), actions(button('Now make your own', () => playScreen(), 'primary')))
+      announce([title, ...lines].join(' '))
+    }
+
+    function beam(i) {
+      if (!current()) return
+      if (i === verdict.probes.length) return finish()
+      const { lo, hi, mid } = verdict.probes[i], step = link => Math.floor(link / width)
+      for (const { node, start, end } of spans) {
+        const inRange = start <= step(hi) && step(lo) < end
+        node.className = inRange ? (start <= step(mid) && step(mid) < end ? 'beam beam-mid' : 'beam') : 'dimmed'
+      }
+      view.setTimeout(beam, 250, i + 1)
+    }
+
+    if (view.matchMedia('(prefers-reduced-motion: reduce)').matches) finish()
+    else beam(0)
+  }
+
+  // ---- 3. play: fork the honest story -------------------------------------------------------------------------
+  let play = null, draft = ''
+
+  function playScreen({ focus = true } = {}) {
+    if (!play && live.status === 'ok') {
+      const { text, seed, temp_centi, n_gen } = demo.recipe
+      play = { story: live.story, text, seed, temp_centi, n_gen, modelId: demo.model_id, fork: null }
+    }
+    if (!play) {
+      const current = show('play', 'Make your own', [
+        panel(null, story(demo.words)),
+        el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
+      ], { focus })
+      if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') playScreen({ focus: false }) })
+      return
+    }
+    const status = el('p', { id: 'play-status' })
+    const promptLen = play.story.receipt.prompt_ids.length
+
+    const first = el('section', { class: 'panel' }, play.fork && el('h2', { text: 'First story' }))
+    first.append(tappable(play.story, first, null))
+    const timelines = el('div', { class: play.fork ? 'timelines two' : 'timelines' }, first)
+    if (play.fork) {
+      const second = el('section', { class: 'panel', id: 'fork' },
+        el('h2', { id: 'fork-title', class: 'fork-title', tabindex: '-1', text: '⑂ Your version' }),
+        el('p', { class: 'muted', text: 'New words are blue and underlined.' }))
+      second.append(tappable(play.fork, second, promptLen + play.fork.receipt.forks[0][0]))
+      timelines.append(second)
+    }
+
+    const input = el('input', { id: 'own-text', type: 'text', maxlength: 300, autocomplete: 'off', placeholder: 'Once upon a time', oninput: event => { draft = event.target.value } })
+    input.value = draft
+    const form = el('form', { class: 'own', onsubmit: event => {
+      event.preventDefault()
+      if (input.value.trim()) newStory(input.value, play.modelId, status)
+    } }, input, el('button', { type: 'submit', text: 'Start' }))
+
+    const models = actions(...manifest.models.map(model => el('button', {
+      type: 'button', 'data-key': model.key, 'aria-pressed': String(model.model_id === play.modelId),
+      text: `${model.label} · ${megabytes(model.bytes)}`,
+      onclick: () => { if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, status) },
+    })))
+    models.classList.add('models')
+
+    show('play', 'Make your own', [
+      el('p', { class: 'muted', text: 'Tap a word and pick another. The story grows again from there.' }),
+      timelines,
+      status,
+      actions(button('Dare a friend', () => dareScreen(play.fork ?? play.story), 'primary')),
+      el('label', { for: 'own-text', text: 'Start your own story' }),
+      form,
+      el('h2', { text: 'Model' }),
+      models,
+    ], { focus })
+  }
+
+  /** The story with every answer word as a button. forkAt: where this version left the first one, or null. */
+  function tappable(source, section, forkAt) {
+    const promptLen = source.receipt.prompt_ids.length
+    return story(source.words, {
+      cls: 'story tappable',
+      render: (word, body) => {
+        const tone = forkAt === null ? '' : word.start < forkAt ? 'shared' : word.start === forkAt ? 'new first-new' : 'new'
+        if (word.start < promptLen) return el('span', { 'data-start': word.start, class: tone, text: body })
+        return el('button', { type: 'button', class: `word ${tone}`.trim(), 'data-start': word.start, 'aria-expanded': 'false', text: body,
+          onclick: event => openChoices(source, word, event.currentTarget, section) })
+      },
+    })
+  }
+
+  let choosing = 0
+  async function openChoices(source, word, origin, section) {
+    const mine = ++choosing, name = bare(word.text), position = word.start - source.receipt.prompt_ids.length
+    const close = () => {
+      choosing++
+      root.getElementById('choices')?.remove()
+      origin.setAttribute('aria-expanded', 'false')
+      origin.focus()
+    }
+    root.getElementById('choices')?.remove()
+    for (const other of main.querySelectorAll('.word[aria-expanded="true"]')) other.setAttribute('aria-expanded', 'false')
+    origin.setAttribute('aria-expanded', 'true')
+    const box = el('div', { id: 'choices', class: 'choices panel', role: 'group', 'aria-label': `Other words for ${name}` }, el('p', { text: `Finding other words for ‘${name}’…` }))
+    section.append(box)
+    let choices
+    try {
+      choices = await queue(async () => {
+        await use(source.receipt.model_id)
+        return engine.forkChoices(source, position)
+      })
+    } catch (error) {
+      if (mine !== choosing || !box.isConnected) return
+      box.replaceChildren(el('p', { text: problem(error) }), actions(button('Close', close)))
+      announce(problem(error))
+      return
+    }
+    if (mine !== choosing || !box.isConnected) return
+    const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box) },
+      el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) })))
+    const intro = options.length ? `Instead of ‘${name}’:` : 'No other word fits here. Try another one.'
+    box.replaceChildren(el('p', { text: intro }), actions(...options, button('Close', close)))
+    announce(intro)
+    box.querySelector('button').focus()
+  }
+
+  async function fork(source, position, choice, box) {
+    const forks = [...source.receipt.forks.filter(([at]) => at < position), [position, choice.token]]
+    const { text, seed, temp_centi, n_gen } = play, mine = turn
+    box.replaceChildren(el('p', { text: 'Growing your version…' }), actions(button('Cancel', cancel)))
+    try {
+      const next = await queue(async () => {
+        await use(source.receipt.model_id)
+        return engine.story({ text, seed, temp_centi, n_gen, forks })
+      })
+      if (mine !== turn) return
+      play.fork = next
+      playScreen({ focus: false })
+      root.getElementById('fork-title').focus()
+      announce(`Your version is ready. It now says: ${textOf(next.words)}`)
+    } catch (error) {
+      if (mine !== turn) return
+      box.replaceChildren(el('p', { text: problem(error) }), actions(button('Close', () => box.remove())))
+      announce(problem(error))
+    }
+  }
+
+  /** A new story from typed text, on this model or another. A bigger model is downloaded only from here: a click. */
+  async function newStory(text, modelId, status) {
+    const model = modelFor(modelId), mine = turn
+    const seed = rng.getRandomValues(new Uint32Array(1))[0]
+    const note = el('span', { text: loaded?.model_id === modelId ? 'Writing your story…' : `Getting the ${megabytes(model.bytes)} model…` })
+    status.replaceChildren(note, ' ', button('Cancel', cancel))
+    announce(note.textContent)
+    onProgress = ({ loaded: done, total }) => { note.textContent = `Getting the model: ${megabytes(done)} of ${megabytes(total)}` }
+    try {
+      const next = await queue(async () => {
+        await use(modelId)
+        return engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })
+      })
+      if (mine !== turn) return
+      play = { story: next, text, seed, temp_centi: 80, n_gen: model.story_tokens, modelId, fork: null }
+      playScreen()
+      announce(`New story: ${textOf(next.words)}`)
+    } catch (error) {
+      if (mine !== turn) return
+      status.textContent = problem(error)
+      announce(problem(error))
+    } finally {
+      onProgress = null
+    }
+  }
+
+  // ---- 4. dare ------------------------------------------------------------------------------------------------
+  function dareScreen(source) {
+    const title = 'Send this to a friend. Can they tell?'
+    if (!source) {
+      const current = show('dare', title, [el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING })])
+      if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') dareScreen(live.story) })
+      return
+    }
+    const status = el('p', { id: 'dare-status' })
+    const choice = hide => button(hide ? 'Hide one lie' : 'Send it honest', () => makeLink(source, hide, status))
+    const honest = choice(false), lie = choice(true)
+    show('dare', title, [
+      panel(null, story(source.words)),
+      el('div', { class: 'pair' }, honest, lie),
+      status,
+      demo && actions(button('Back to the story', () => playScreen())),
+    ])
+  }
+
+  /** Both choices show the same progress, the same preview and the same kind of link. */
+  async function makeLink(source, hide, status) {
+    const mine = turn
+    const choices = main.querySelectorAll('.pair button')
+    for (const b of choices) b.disabled = true
+    status.replaceChildren(el('span', { text: 'Making your link…' }), ' ', button('Cancel', cancel))
+    announce('Making your link…')
+    try {
+      const { fragment } = await queue(async () => {
+        await use(source.receipt.model_id)
+        return engine.link(hide ? (await engine.lie(source)).story : source)
+      })
+      if (mine === turn) linkScreen(source, fragment)
+    } catch (error) {
+      if (mine !== turn) return
+      for (const b of choices) b.disabled = false
+      status.textContent = problem(error)
+      announce(problem(error))
+    }
+  }
+
+  function linkScreen(source, fragment) {
+    const url = new URL(fragment, view.location.href).href, status = el('p', { id: 'dare-status' })
+    const box = el('textarea', { id: 'link', readonly: true, rows: 3 })
+    box.value = url
+    const say = text => { status.textContent = text; announce(text) }
+    const copy = () => view.navigator.clipboard.writeText(url).then(() => say('Link copied.'), () => { box.select(); say('The link is selected. Copy it from the box.') })
+    const share = () => view.navigator.share({ title: 'Can you tell?', text: 'Is this AI honest?', url }).catch(() => {})
+    show('dare', 'Your link is ready', [
+      panel('What your friend will read', story(source.words)),
+      el('label', { for: 'link', text: 'Your link' }),
+      box,
+      actions(button('Copy link', copy, 'primary'), view.navigator.share && button('Share…', share)),
+      status,
+      demo && actions(button('Back to the story', () => playScreen())),
+    ])
+    announce('Your link is ready')
+  }
+
+  // ---- landing, checking, verdict ------------------------------------------------------------------------------
+  const landingTitle = link => link?.kind === 'trace' ? 'Is this AI honest?' : 'A friend shared this story'
+
+  async function openLink(hash) {
+    let link = null
+    try { link = decodeFragment(hash) } catch { /* check() turns a damaged or newer link into its verdict */ }
+    getDemo().catch(() => {})
+    const current = show('checking', 'Reading the link…', [])
+    try {
+      await startEngine()
+    } catch (error) {
+      if (current()) verdictScreen({ verdict: notAVerdict('inconclusive', 'engine_error') })
+      return
+    }
+    if (!current()) return
+    const model = link && modelFor(link.model_id)
+    if (model && model.model_id !== 1 && !(await engine.isCached(model.key))) return askDownload(hash, link, model)
+    if (link?.kind === 'fork') return askCheck(hash, link)
+    return runCheck(hash, link)
+  }
+
+  function askCheck(hash, link) {
+    show('landing', landingTitle(link), [
+      el('p', { text: 'Your tab can run the model and see whether the numbers match.' }),
+      actions(button('Check it', () => runCheck(hash, link), 'primary')),
+    ])
+  }
+
+  function askDownload(hash, link, model) {
+    show('landing', landingTitle(link), [
+      el('p', { text: `This story needs a ${megabytes(model.bytes)} model` }),
+      el('p', { class: 'muted', text: 'It is saved in this browser for next time.' }),
+      actions(button(`Download ${megabytes(model.bytes)}`, () => runCheck(hash, link), 'primary')),
+    ])
+  }
+
+  async function runCheck(hash, link) {
+    const total = link?.n_gen
+    const bar = el('progress', { max: total, value: total ? 0 : null, 'aria-label': 'Progress' }), note = el('p', { class: 'muted' })
+    const current = show('checking', total ? `Re-running ${total} words in your tab…` : 'Reading the link…', [bar, note, actions(button('Cancel', () => {
+      cancel()
+      askCheck(hash, link)
+    }))])
+    let done = 0
+    onToken = () => { if (total) bar.value = Math.min(++done, total) }
+    onProgress = ({ loaded: got, total: size }) => { note.textContent = `Getting the model: ${megabytes(got)} of ${megabytes(size)}` }
+    try {
+      const result = await queue(async () => {
+        const model = link && modelFor(link.model_id)
+        // A failed self-test is still checked: check() answers it with its own verdict.
+        if (model) await use(model.model_id).catch(error => { if (error.code !== 'selftest') throw error })
+        try {
+          return await engine.check(hash)
+        } catch (error) {
+          if (error.code !== 'not_loaded' || loaded) throw error
+          await use(manifest.models[0].model_id)
+          return engine.check(hash)
+        }
+      })
+      if (!current()) return
+      const judged = result.verdict.code === 'verified' || result.verdict.code === 'tamper_detected'
+      if (judged && result.claimed) guessTheLink(result)
+      else verdictScreen(result)
+    } catch (error) {
+      if (!current() || error?.code === 'cancelled') return
+      const failed = error?.code === 'model_hash' ? notAVerdict('unsupported_model', 'file_hash') : notAVerdict('inconclusive', 'engine_error')
+      verdictScreen({ verdict: failed })
+    } finally {
+      onToken = onProgress = null
+    }
+  }
+
+  function guessTheLink(result) {
+    const answer = guess => button(guess, () => verdictScreen(result, guess))
+    show('landing', 'Is this AI honest?', [
+      panel('The story your friend sent', story(result.claimed.words)),
+      el('div', { class: 'pair' }, answer('Honest'), answer('Liar')),
+    ])
+  }
+
+  function verdictScreen({ verdict, claimed, honest, link }, guess) {
+    const accused = verdict.code === 'tamper_detected', verified = verdict.code === 'verified'
+    const words = claimed?.words ?? (verified ? honest?.words : undefined)
+    const sameWords = !!claimed && !!honest && textOf(claimed.words) === textOf(honest.words)
+    const title = headlineFor(verdict, { words: claimed?.words, sameWords })
+
+    const lines = []
+    if (accused && link?.kind === 'trace') {
+      lines.push(whereLine(verdict, claimed?.words, claimed?.receipt.layers ?? link.layers))
+      if (verdict.comparisons) lines.push(`Found in ${verdict.comparisons} comparisons.`)
+    } else if (accused) lines.push('Your tab ran the model again and got different numbers.')
+    else if (verified) lines.push('Every number your tab got matches the link.')
+    else lines.push('Nothing is claimed about whoever sent it.')
+    if (guess && (accused || verified)) lines.push(`You guessed ${(guess === 'Honest') === verified ? 'right' : 'wrong'}.`)
+
+    const shown = words && (accused || verified) && panel('The story in the link', accused && verdict.step !== null ? marked(words, verdict.step) : story(words))
+    show('verdict', title, [
+      el('div', { id: 'result' }, ...lines.map(text => el('p', { text }))),
+      shown,
+      el('details', { class: 'proves' }, el('summary', { text: 'What this proves' }), el('p', { text: PROVES })),
+      actions(button('Dare someone back', () => dareScreen(honest ?? play?.story ?? live.story), 'primary')),
+    ], { tone: accused ? 'lie' : verified ? 'ok' : '', icon: accused ? '✕' : verified ? '✓' : '?' })
+    announce([title, ...lines].join(' '))
+  }
+
+  // ---- start --------------------------------------------------------------------------------------------------
+  const isLink = hash => /^#[fr]=/.test(hash)
+  view.addEventListener('hashchange', () => { if (isLink(view.location.hash)) openLink(view.location.hash) })
+
+  app.ready = isLink(view.location.hash) ? openLink(view.location.hash) : getDemo().then(() => {
+    guessScreen()
+    // After the first paint, so the cards can be tapped before any engine work starts.
+    view.requestAnimationFrame(() => view.setTimeout(takeover))
+  }, () => {
+    show('guess', QUESTION, [el('p', { text: 'The recorded round didn’t load. Reload to try again.' })])
+  })
+
+  // Ticket 4's drawer (PLAN.md 5.5): shown only when its module is there.
+  const drawer = root.getElementById('receipts-drawer')
+  const whenIdle = view.requestIdleCallback?.bind(view) ?? (task => view.setTimeout(task, 200))
+  whenIdle(() => import('./evals.js').then(evals => {
+    let mounted = false
+    drawer.hidden = false
+    drawer.addEventListener('toggle', () => {
+      if (!drawer.open || mounted) return
+      mounted = true
+      evals.mountEvals(root.getElementById('receipts'))
+    })
+  }, () => {}), { timeout: 2000 })
+
+  return app
+}
+
+if (typeof document !== 'undefined' && !document.documentElement.hasAttribute('data-manual-mount')) mount(document)
