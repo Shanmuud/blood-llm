@@ -248,7 +248,8 @@ export function* checkSteps(fragment, { engine, manifest, loadedId, selftestOk =
   if (!link) return out(refuse('malformed_receipt', 'not_a_link'))
 
   // Rows 3, 4, 5 and 7 need only the manifest, so they are answered without a loaded model.
-  // ponytail: one ABI exists. When ABI 2 ships, load the old build here; the manifest will need a self-test hash per ABI.
+  // Only ABI 1 exists, so a link from another ABI is refused. Replaying one on its old build (PLAN.md 5.2, row 3) also
+  // needs a self-test hash per ABI in the manifest.
   const model = manifest.models.find(m => m.model_id === link.model_id) ?? null
   const env = { abi: manifest.abi, scoringMode: manifest.scoring_mode, model, modelOk: true, selftestOk: true, poked: false }
   const early = preflight(link, env)
@@ -316,6 +317,7 @@ async function store(mode, action) {
 
 function serve(scope) {
   let manifest, engine = null, loaded = null, broken = false, badModel = null, job = null
+  const builds = new Map() // WASM bytes by address, so that a later load needs no network
   const emit = (event, data) => scope.postMessage({ event, data })
   const drop = () => { try { engine?.dispose() } catch { /* a trapped instance cannot even free */ } engine = null }
 
@@ -372,12 +374,15 @@ function serve(scope) {
   async function load({ key }, signal) {
     const model = manifest.models.find(m => m.key === key) ?? fail('model_fetch', `unknown model ${key}`)
     const simd = WebAssembly.validate(SIMD_PROBE), build = manifest.builds.find(b => b.simd === simd && b.abi === manifest.abi)
-    let wasm
-    try {
-      const response = await fetch(build.url, { signal })
-      if (!response.ok) fail('wasm_failed', `HTTP ${response.status}`)
-      wasm = new Uint8Array(await response.arrayBuffer())
-    } catch (e) { fail(signal.aborted ? 'cancelled' : 'wasm_failed', String(e)) }
+    let wasm = builds.get(build.url)
+    if (!wasm) {
+      try {
+        const response = await fetch(build.url, { signal })
+        if (!response.ok) fail('wasm_failed', `HTTP ${response.status}`)
+        wasm = new Uint8Array(await response.arrayBuffer())
+      } catch (e) { fail(signal.aborted ? 'cancelled' : 'wasm_failed', String(e)) }
+      builds.set(build.url, wasm)
+    }
 
     // The old model goes only once the new bytes are here, so a cancelled or failed download keeps it.
     // It still goes before the new one is opened: two big instances may not fit.

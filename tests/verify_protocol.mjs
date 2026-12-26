@@ -280,7 +280,8 @@ const honestReceipt = receiptOf(e, K260, demoRecipe, made.honest)
   const lengths = []
   for (const key of FAST ? [K260] : [K260, K15, K135]) {
     const eng = engine(key), recipe = recipeFor(eng, key)
-    // The shared 135M chat prompt is the one the 151 figure was measured with (research/blood-llm-consolidated-v2.md).
+    // PLAN.md does not say which chat prompt the 151 bound is for. Asserted here for the chat-wrapped dragon prompt, which
+    // research/blood-llm-consolidated-v2.md uses for its 135M links. Longer chat prompts pass 151: all are printed below.
     if (key === K135) recipe.prompt_ids = eng.encode('<|im_start|>system\nYou are a helpful AI assistant named SmolLM, trained by Hugging Face<|im_end|>\n<|im_start|>user\nWrite a short story about a dragon.<|im_end|>\n<|im_start|>assistant\n', { bos: false, control: true })
     const r = receiptOf(eng, key, recipe, eng.run(recipe))
     const long = encodeTrace(r).fragment.length, short = encodeFork({ ...r, seed: 0xffffffff }).length // the longest a seed can be
@@ -289,6 +290,11 @@ const honestReceipt = receiptOf(e, K260, demoRecipe, made.honest)
     lengths.push(`${key} #r=${long} #f=${short}`)
   }
   log('link lengths:', lengths.join(' · '))
+  if (!FAST) {
+    const r = receiptOf(engine(K135), K135, recipeFor(engine(K135), K135), engine(K135).run(recipeFor(engine(K135), K135)))
+    const sizes = ENG[K135].cases.map(c => `${c.prompt_ids.length} ids: ${encodeFork({ ...r, prompt_ids: c.prompt_ids, seed: 0xffffffff }).length}`)
+    log('135M #f= for the golden chat prompts (not bound by a test):', sizes.join(' · '))
+  }
 }
 
 // ---------- the worker and EngineClient in real Chromium, served under /blood-llm/ like Pages ----------
@@ -374,11 +380,11 @@ async function browserChecks() {
     assert.equal(await page.evaluate(async () => (await client.check('#r=AAAA')).verdict.code), 'malformed_receipt')
 
     // ----- second load comes from IndexedDB with the network blocked -----
-    await page.context().route(SITE, r => r.abort())
+    await page.context().route('**/*', r => r.abort()) // the whole network, not only the model
     got = await load(page, K260)
     assert.deepEqual([got.from, got.info.selftest_ok], [['cache'], true])
     assert.equal((await story(page, { text: TEXT })).final, plain(K260))
-    await page.context().unroute(SITE)
+    await page.context().unroute('**/*')
 
     // ----- a damaged cache entry is deleted and fetched again -----
     for (const damage of ['garbage', 'one byte']) {
