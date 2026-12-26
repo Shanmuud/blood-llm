@@ -1024,6 +1024,26 @@ scenarios['a link that becomes ready leaves a visitor on the way back they moved
   })
 }
 
+scenarios['a visitor on "Back to the start" keeps it when a later screen arrives'] = async () => {
+  await on({ fake: { hold: 'load' }, hash: '#r=zzzz' }, async page => {
+    await button(page, 'Dare someone back').click()
+    await page.getByText('Starting the model…').waitFor()
+    await button(page, 'Back to the start').focus()
+    await release(page)
+    await button(page, 'Send it honest').waitFor()
+    assert.equal(await active(page), 'Back to the start')
+    assert.equal(await announced(page), 'Ready. Choose how to send your story.')
+    await set(page, { hold: 'link' })
+    await button(page, 'Send it honest').click()
+    await button(page, 'Back to the start').focus()
+    await release(page)
+    await headline(page, 'Your link is ready')
+    assert.equal(await active(page), 'Back to the start')
+    await page.keyboard.press('Enter') // and it still does what it says
+    await headline(page, 'Tap the liar')
+  })
+}
+
 scenarios['a disabled button looks disabled'] = async () => {
   await on({ fake: { linkDelay: 5000 } }, async page => {
     await toPlay(page)

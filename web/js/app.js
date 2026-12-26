@@ -9,6 +9,7 @@ const OFF = "This browser can't run the live parts, so this round stays recorded
 const NO_ROUND = "The recorded round didn't load."
 const TAPPABLE = 'Ready. Tap a word to change the story.'
 const SENDABLE = 'Ready. Choose how to send your story.'
+const TO_START = 'Back to the start'
 const FULL = `A link can carry ${LIMITS.forks} swapped words. Pick an earlier word, or dare a friend with this one.`
 const STARTING = 'Starting the model…'
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
@@ -332,7 +333,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       const current = show('play', 'Make your own', [
         panel(null, story(demo.words)),
         el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
-        live.status === 'off' && actions(button('Back to the start', () => guessScreen())),
+        live.status === 'off' && actions(button(TO_START, () => guessScreen())),
       ], { focus })
       if (live.status !== 'off') takeover().then(() => {
         if (!current() || live.status === 'pending') return
@@ -551,18 +552,23 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   }
 
   // ---- 4. dare ------------------------------------------------------------------------------------------------
-  function dareScreen(source, { focus = true } = {}) {
+  // A screen that arrives late keeps "Back to the start" for a visitor standing on it, so it is not swapped away.
+  const onStart = () => root.activeElement?.textContent === TO_START
+  const wayBack = toStart => demo && actions(toStart ? button(TO_START, () => guessScreen()) : button('Back to the story', () => playScreen()))
+
+  function dareScreen(source, { focus = true, toStart = false } = {}) {
     const title = 'Send this to a friend. Can they tell?'
     if (!source) {
       const lost = live.status === 'lost' && !demo
       const current = show('dare', title, [
         el('p', { class: 'muted', text: lost ? NO_ROUND : live.status === 'off' ? OFF : STARTING }),
         lost && actions(button('Try again', () => { takeover(); dareScreen() }, 'primary')),
-        demo && actions(button('Back to the start', () => guessScreen())),
+        demo && actions(button(TO_START, () => guessScreen())),
       ], { focus })
       if (!lost && live.status !== 'off') takeover().then(() => {
         if (!current() || live.status === 'pending') return
-        redraw(() => dareScreen(live.story, { focus: false }), headline, headline())
+        const toStart = onStart()
+        redraw(() => dareScreen(live.story, { focus: false, toStart }), headline, headline())
         announce(live.story ? SENDABLE : live.status === 'lost' ? NO_ROUND : OFF)
       })
       return
@@ -574,7 +580,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       panel(null, story(source.words)),
       el('div', { class: 'pair' }, honest, lie),
       status,
-      demo && actions(button('Back to the story', () => playScreen())),
+      wayBack(toStart),
     ], { focus })
   }
 
@@ -595,7 +601,9 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     announce(progress.note.textContent)
     try {
       const { fragment } = await task(() => withModel(id, async () => engine.link(hide ? (await engine.lie(source)).story : source)))
-      if (mine === turn) redraw(() => linkScreen(source, fragment, { focus: false }), headline, status, origin)
+      if (mine !== turn) return
+      const toStart = onStart()
+      redraw(() => linkScreen(source, fragment, { focus: false, toStart }), headline, status, origin)
     } catch (error) {
       if (mine !== turn) return
       for (const b of choices) b.disabled = false
@@ -608,7 +616,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
   }
 
-  function linkScreen(source, fragment, { focus }) {
+  function linkScreen(source, fragment, { focus, toStart }) {
     const url = new URL(fragment, view.location.href).href, status = el('p', { id: 'dare-status' })
     const box = el('textarea', { id: 'link', readonly: true, rows: 3 })
     box.value = url
@@ -621,7 +629,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       box,
       actions(button('Copy link', copy, 'primary'), view.navigator.share && button('Share…', share)),
       status,
-      demo && actions(button('Back to the story', () => playScreen())),
+      wayBack(toStart),
     ], { focus })
     announce('Your link is ready')
   }
@@ -748,7 +756,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       actions(
         retry && button('Try again', retry, 'primary'),
         dare,
-        !retry && !dare && demo && button('Back to the start', () => guessScreen(), 'primary'),
+        !retry && !dare && demo && button(TO_START, () => guessScreen(), 'primary'),
       ),
     ], { tone: accused ? 'lie' : verified ? 'ok' : '', icon: accused ? '✕' : verified ? '✓' : '?' })
     announce([title, ...lines].join(' '))
