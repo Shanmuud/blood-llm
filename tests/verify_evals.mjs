@@ -1,5 +1,5 @@
 // The eval drawer and its receipts (PLAN.md 7.4).
-//   node tests/verify_evals.mjs [--fast]
+//   node tests/verify_evals.mjs [--fast] [--only=part of a scenario name]
 // --fast: the committed JSON and the grammar module only. No browser, no model, no network.
 // Full: also re-runs 20 fixed rows of each set on the real 135M model, then drives the drawer in a real browser.
 import fs from 'node:fs'
@@ -307,11 +307,13 @@ if (!FAST) {
       assert.ok(text.includes(number), `missing: ${number}`)
     }
     assert.doesNotMatch(text, ACCUSING)
+    assert.equal(await page.locator('#receipts [role=status], #receipts [aria-live]').count(), 0, 'the page has one live region')
     assert.match(await loadButton(page).innerText(), /92 MB.*1\.4 MB/s, 'the button states the sizes')
     assert.equal(Math.round(fs.statSync(WASM).size / 1e5) / 10, 1.4, 'the stated grammar size')
     const blimpRows = await rowsOf(page, 'blimp'), argRows = await rowsOf(page, 'args')
     assert.equal(await blimpRows.count(), 201)
     assert.equal(await argRows.count(), 100)
+    assert.ok(!(await drawer(page).textContent()).includes('✕'), '✕ is the page\'s mark for a tampered run, not for a wrong answer')
     assert.ok(await blimpRows.first().getByRole('button', { name: /^Re-run/ }).isDisabled(), 'Re-run cannot start a download')
     assert.deepEqual(heavy(requests).map(u => u.split('/').pop()), ['eval-receipts.json'])
   })
@@ -345,6 +347,7 @@ if (!FAST) {
       await loadModel(page)
       const first = (await rowsOf(page, 'blimp')).first()
       assert.match(await rerun(first), /Different result here/)
+      assert.match(await first.locator('p', { hasText: 'Different result here' }).innerText(), /^\?/, 'the mark for "we cannot say", not a cross')
       assert.doesNotMatch(await drawer(page).innerText(), ACCUSING)
       assert.doesNotMatch(await page.locator('#announce').textContent(), ACCUSING)
       const red = await page.evaluate(() => [...document.querySelectorAll('#receipts *')].some(e => getComputedStyle(e).color === 'rgb(255, 154, 139)'))
@@ -380,8 +383,43 @@ if (!FAST) {
       await page.locator('#receipts-drawer > summary').click()
       await page.locator('#receipts-drawer > summary').click()
       await row.getByText('Cancelled').waitFor()
+      // So does closing its section: a job nobody can see must not hold the other rows.
+      await row.getByRole('button', { name: /^Re-run/ }).click()
+      await row.getByRole('button', { name: 'Cancel' }).waitFor()
+      const section = drawer(page).locator('details[data-set="args"] > summary')
+      await section.click()
+      await section.click()
+      await row.getByText('Cancelled').waitFor()
+      assert.ok(await drawer(page).locator('details[data-set="args"] article').nth(1).getByRole('button', { name: /^Re-run/ }).isEnabled())
     })
   }
+
+  scenarios['rows that fail to load: focus stays through Try again'] = () => {
+    let first = true
+    return on({ allow: ['503'], routes: [['**/data/eval-receipts.json', r => first ? (first = false, r.fulfill({ status: 503 })) : r.fallback()]] }, async page => {
+      await page.locator('#label', { hasText: 'Re-run live in your tab' }).waitFor({ timeout: 60000 }) // it shares the live region
+      await page.locator('#receipts-drawer > summary').click()
+      const again = drawer(page).getByRole('button', { name: 'Try again' })
+      await again.focus()
+      assert.match(await page.locator('#announce').textContent(), /rows didn't load/)
+      await page.keyboard.press('Enter')
+      await drawer(page).getByText('This is not an official score').waitFor()
+      assert.ok(await page.evaluate(() => document.getElementById('receipts').contains(document.activeElement)), 'focus is still in the drawer')
+    })
+  }
+
+  // A worker that loads at once and then dies on the first row, as a trap would.
+  const STOPPING = `onmessage = ({ data: { id, op } }) => { if (op === 'load') postMessage({ id, value: { selftest: true } }); else if (op !== 'cancel') postMessage({ id, error: { code: 'engine_stopped' } }) }`
+  scenarios['a stopped engine points back to the load button'] = () => on({ routes: [['**/js/eval-worker.js', r => r.fulfill({ contentType: 'text/javascript', body: STOPPING })]] }, async page => {
+    await openDrawer(page)
+    await loadModel(page)
+    const row = (await rowsOf(page, 'blimp')).first()
+    await row.getByRole('button', { name: /^Re-run/ }).press('Enter')
+    await row.getByText('The engine stopped').waitFor()
+    assert.doesNotMatch(await row.innerText(), /Press Re-run to try again/)
+    assert.ok(await loadButton(page).isVisible())
+    assert.ok(await loadButton(page).evaluate(e => e === document.activeElement), 'focus on the way on')
+  })
 
   for (const [scheme, width] of [['light', 375], ['dark', 375], ['light', 1280], ['dark', 1280]]) {
     scenarios[`${scheme} ${width}px: contrast, targets and no sideways scroll with the drawer open`] = () => on({ scheme, width }, async page => {
@@ -398,13 +436,14 @@ if (!FAST) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-const failed = []
-for (const [name, run] of Object.entries(scenarios)) {
+const failed = [], only = process.argv.find(a => a.startsWith('--only='))?.slice(7)
+const queue = Object.entries(scenarios).filter(([name]) => !only || name.includes(only))
+for (const [name, run] of queue) {
   const started = Date.now()
   try { await run(); if (!FAST) console.log(`ok   ${name} (${Date.now() - started} ms)`) }
   catch (error) { failed.push(name); console.log(`FAIL ${name}\n  ${error.message.split('\n').slice(0, 30).join('\n  ')}`) }
 }
 await cleanup()
-const count = Object.keys(scenarios).length
+const count = queue.length
 console.log(`verify_evals (${FAST ? 'fast' : 'full'}): ${count - failed.length} of ${count} passed`)
 process.exit(failed.length ? 1 : 0)

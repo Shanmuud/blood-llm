@@ -278,7 +278,7 @@ function serve(scope) {
       scope.postMessage({ id, value: await jobs[op](args, mine.controller.signal, progress => scope.postMessage({ id, progress })) })
     } catch (e) {
       if (!(e instanceof EngineError)) engine = grammar = null // a WASM trap leaves the instance unusable
-      scope.postMessage({ id, error: { code: e instanceof EngineError ? e.code : 'engine_error', message: String(e?.message ?? e) } })
+      scope.postMessage({ id, error: { code: e instanceof EngineError ? e.code : 'engine_stopped', message: String(e?.message ?? e) } })
     } finally {
       end?.()
       if (mine && job === mine) job = null

@@ -26,7 +26,8 @@ function el(tag, props = {}, children = []) {
 }
 const count = n => n.toLocaleString('en-US')
 const percent = (part, whole) => `${(100 * part / whole).toFixed(2)}%`
-const verdictLine = (ok, text) => el('p', {}, [el('span', { class: 'icon', 'aria-hidden': 'true', text: ok ? '✓' : '✕' }), text])
+// Never ✕: that is the page's mark for a tampered run. '?' is what the page uses when it cannot say.
+const marked = (mark, text) => el('p', {}, [el('span', { class: 'icon', 'aria-hidden': 'true', text: mark }), text])
 
 /** A recorded score, for display only. */
 function score(hex) {
@@ -77,13 +78,25 @@ async function getJson(url) {
 }
 
 export function mountEvals(container) {
-  const loading = el('p', { class: 'muted', role: 'status', text: 'Loading the rows…' })
-  const load = () => getJson(new URL('../data/eval-receipts.json', HERE)).then(data => render(container, data), () => {
-    loading.textContent = "The rows didn't load."
-    const again = el('button', { type: 'button', text: 'Try again', onclick: () => { again.remove(); loading.textContent = 'Loading the rows…'; load() } })
-    container.append(again)
-  })
-  container.replaceChildren(loading)
+  const line = el('p', { class: 'muted', text: 'Loading the rows…' })
+  const again = el('button', { type: 'button', text: 'Try again', onclick: () => load() })
+  let loading = false
+  async function load() {
+    if (loading) return
+    loading = true
+    line.textContent = 'Loading the rows…'
+    try {
+      const data = await getJson(new URL('../data/eval-receipts.json', HERE))
+      const waiting = document.activeElement === again
+      render(container, data)
+      if (waiting) container.firstElementChild.focus()
+    } catch {
+      line.textContent = "The rows didn't load."
+      announce(line.textContent)
+      if (!again.isConnected) container.append(again) // it stays put while it retries, and keeps the focus
+    } finally { loading = false }
+  }
+  container.replaceChildren(line)
   load()
 }
 
@@ -158,24 +171,29 @@ function render(container, data) {
         const label = text => { button.textContent = text; button.setAttribute('aria-label', text === 'Re-run' ? `Re-run ${name}` : text) }
         label('Cancel')
         const line = el('p', { class: 'muted', text: 'Running in your tab…' })
+        let stopped = false
         out.replaceChildren(line)
         try {
           const result = await engine.call(op, { row: recorded }, ({ steps }) => { line.textContent = `Running in your tab… step ${steps}` })
           const { same, lines } = judge(result)
-          out.replaceChildren(verdictLine(same, lines[0]), ...lines.slice(1).map(text => el('p', { text })))
+          out.replaceChildren(marked(same ? '✓' : '?', lines[0]), ...lines.slice(1).map(text => el('p', { text })))
           announce(`${name}: ${lines[0]}`)
         } catch (error) {
-          line.textContent = error.code === 'cancelled' ? 'Cancelled.' : 'This row did not finish. Press Re-run to try again.'
+          stopped = ['engine_stopped', 'not_loaded', 'wasm_failed'].includes(error.code)
+          line.textContent = stopped ? 'The engine stopped. Load the checker again with the button above, then press Re-run.'
+            : error.code === 'cancelled' ? 'Cancelled.' : 'This row did not finish. Press Re-run to try again.'
           announce(`${name}: ${line.textContent}`)
-          if (error.code === 'not_loaded' || error.code === 'engine_error') {
+        } finally {
+          label('Re-run')
+          const waiting = document.activeElement === button
+          if (stopped) {
             loaded = false
             loadButton.hidden = false
             loadButton.textContent = loadLabel
             status.textContent = 'The engine stopped. Load it again to re-run rows.'
           }
-        } finally {
-          label('Re-run')
           setBusy(null)
+          if (stopped && waiting) loadButton.focus() // Re-run is now off: move to the way on
         }
       },
     })
@@ -187,7 +205,7 @@ function render(container, data) {
   const blimpRow = r => row(r.id.replace(':', ' · pair ').replaceAll('_', ' '), [
     el('p', { class: 'muted', text: 'Grammatical' }), el('p', { class: 'story', text: r.good }),
     el('p', { class: 'muted', text: 'Not grammatical' }), el('p', { class: 'story', text: r.bad }),
-    verdictLine(r.right, `${r.right ? 'Right' : 'Wrong'}: the model scored them ${score(r.good_lp)} and ${score(r.bad_lp)} (higher wins).`),
+    marked(r.right ? '✓' : '–', `${r.right ? 'Right' : 'Wrong'}: the model scored them ${score(r.good_lp)} and ${score(r.bad_lp)} (higher wins).`),
   ], 'blimp', { good_ids: r.good_ids, bad_ids: r.bad_ids }, ({ good_lp, bad_lp }) => {
     const same = good_lp === r.good_lp && bad_lp === r.bad_lp
     return {
@@ -203,7 +221,7 @@ function render(container, data) {
     const outcome = r.right ? 'Right: valid JSON with the right arguments.' : r.valid ? 'Wrong: valid JSON, wrong arguments.'
       : r.grammar_ids.length >= MAX_NEW ? `Wrong: the answer hit the ${MAX_NEW}-token limit before the JSON closed.` : 'Wrong: not valid JSON for this schema.'
     return row(r.id.replaceAll('_', ' '), [
-      el('p', { class: 'story', text: r.question }), el('p', { class: 'muted', text: `Arguments: ${names}` }), verdictLine(r.right, outcome),
+      el('p', { class: 'story', text: r.question }), el('p', { class: 'muted', text: `Arguments: ${names}` }), marked(r.right ? '✓' : '–', outcome),
     ], 'args', { prompt_ids: r.prompt_ids, schema: r.schema }, result => {
       const same = result.grammar_ids.join() === r.grammar_ids.join() && result.free_ids.join() === r.free_ids.join()
       return {
@@ -216,12 +234,17 @@ function render(container, data) {
     })
   }
 
-  const rows = (set, title, list, make) => el('details', { 'data-set': set }, [el('summary', { text: title }), el('div', { class: 'timelines' }, list.map(make))])
+  // Closing a section leaves its job's screen, so it cancels the job, as closing the drawer does.
+  const rows = (set, title, list, make) => {
+    const section = el('details', { 'data-set': set }, [el('summary', { text: title }), el('div', { class: 'timelines' }, list.map(make))])
+    section.addEventListener('toggle', () => { if (!section.open && section.contains(busy)) engine.cancel() })
+    return section
+  }
 
   const wrong = args.grammar_valid - args.grammar_right
   const cut = args.rows.filter(r => !r.valid && r.grammar_ids.length >= MAX_NEW).length
   container.replaceChildren(
-    el('p', { text: 'What is a 135M model good for? Each row shown here can be run again in your own tab, including the rows it gets wrong.' }),
+    el('p', { tabindex: '-1', text: 'What is a 135M model good for? Each row shown here can be run again in your own tab, including the rows it gets wrong.' }),
     el('h2', { text: 'Which sentence is grammatical? (BLiMP)' }),
     el('p', { text: `SmolLM2-135M gave the correct sentence the higher score in ${count(blimp.right)} of ${count(blimp.pairs)} pairs (${percent(blimp.right, blimp.pairs)}). A word-frequency rule with no model: ${percent(blimp.baseline_right, blimp.pairs)}.` }),
     el('h2', { text: 'Filling in function arguments (BFCL)' }),
@@ -229,7 +252,7 @@ function render(container, data) {
     el('h2', { text: 'Read these with the numbers' }),
     el('ul', {}, [
       `${wrong} of the ${args.grammar_valid} valid answers are wrong.`,
-      `Valid JSON is guaranteed by construction by the grammar module, so it is not the result. ${args.grammar_valid} of ${args.items} answers are valid; ${cut} hit the ${MAX_NEW}-token limit before the JSON closed.`,
+      `Every answer the grammar module finishes is valid JSON, guaranteed by construction, so that is not the result. ${args.grammar_valid} of ${args.items} finished; ${cut} hit the ${MAX_NEW}-token limit before the JSON closed.`,
       'This is not an official score. The items are a seeded sample and the argument scorer is our own.',
       'At choosing a tool name, this small model loses to a bag-of-words rule (75.0% against 90.5%).',
     ].map(text => el('li', { text }))),

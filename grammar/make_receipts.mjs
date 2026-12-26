@@ -1,4 +1,4 @@
-// Writes web/data/eval-receipts.json from pinned data (PLAN.md 7.4). About 5 minutes on 8 cores.
+// Writes web/data/eval-receipts.json from pinned data (PLAN.md 7.4). About 7 minutes on 8 cores.
 //   node script/fetch_models.mjs smollm2-135m-q4_0
 //   pip install -r grammar/requirements.txt          (a virtualenv is fine: set PYTHON to its python)
 //   node grammar/make_receipts.mjs [--data=DIR] [--workers=N]
