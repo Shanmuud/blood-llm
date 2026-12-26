@@ -1,0 +1,6 @@
+// Blood's own grammar package, built as the WASM module the eval drawer loads. We write no grammar code (PLAN.md 7.4).
+// The callback list is the one `blood pkg lock` asked for.
+Package {
+    name: "grammar_wasm"
+    deps: [ Dep { name: "grammar", source: .Blood, allow_ffi: true, allow_callbacks: ["bg_abi_version", "bg_accept_and_fill_batch", "bg_accept_and_fill_batch_flags", "bg_accept_and_fill_batch_indexed", "bg_batch_fill_bitmask", "bg_compile_ebnf", "bg_compile_ebnf_ex", "bg_compile_json_schema", "bg_compile_json_schema_ex", "bg_compile_regex", "bg_compile_structural_tag", "bg_grammar_free", "bg_grammar_has_forks", "bg_grammar_inst_count", "bg_matcher_accept_bytes", "bg_matcher_accept_token", "bg_matcher_clone_reset", "bg_matcher_fill_bitmask", "bg_matcher_find_jump_forward", "bg_matcher_free", "bg_matcher_is_complete", "bg_matcher_is_terminated", "bg_matcher_new", "bg_matcher_new_ex", "bg_matcher_probe_token", "bg_matcher_reset", "bg_matcher_rollback", "bg_matcher_set_trigger", "bg_matcher_set_trigger_tokens", "bg_matcher_speculative_step", "bg_matcher_step", "bg_matcher_verify_draft", "bg_shadow_compare_step", "bg_vocab_free", "bg_vocab_last_error", "bg_vocab_logits_size", "bg_vocab_mask_words", "bg_vocab_new", "bg_vocab_new_ex", "bg_vocab_size"] } ]
+}
