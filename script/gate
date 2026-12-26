@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Exit codes: 0 clean, 1 a check failed, 2 the gate could not run. Both 1 and 2 fail CI.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+. script/env.sh
+if [ $# -eq 0 ]; then
+  # The program is named by platform: Git Bash claims "bl" exists when only "bl.exe" does.
+  case "$(uname -s)" in Darwin) set -- bl native.dylib ;; Linux) set -- bl native.so ;; *) set -- bl.exe native.dll ;; esac
+  set -- web/wasm/onebitliar_simd.wasm web/wasm/onebitliar_scalar.wasm "eng/out/$1" "eng/out/$2"
+fi
+exec node script/gate.mjs "$@"

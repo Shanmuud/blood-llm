@@ -1,0 +1,8 @@
+{
+  "name": "one-bit-liar",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "bash script/test", "test:fast": "bash script/test_fast" },
+  "devDependencies": { "playwright": "1.66.1" }
+}

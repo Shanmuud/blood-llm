@@ -1,0 +1,238 @@
+/// Thin C ABI. Every function takes an opaque handle; errors are negative. No export takes a float.
+namespace bl
+
+priv struct Staged { bytes: Vec<u8>, sha: std.crypto.Sha256 }
+
+@export("bl_abi")
+pub fn bl_abi() -> u32 { ABI }
+
+@export("bl_new")
+pub fn bl_new(bytes: u32) -> u64 {
+    match std.hot.try_box_new<Staged>(Staged { bytes: Vec.with_capacity<u8>(bytes.to_u64()), sha: std.crypto.Sha256.new() }) { .Ok(h) => h, .Err(_) => 0u64 }
+}
+
+/// Copies one chunk of the GGUF in and hashes it on the way.
+@export("bl_append")
+pub fn bl_append(h: u64, chunk: [u8]) -> i32 {
+    let .Some(s) = std.hot.try_box_take<Staged>(h) else { return E_HANDLE }
+    s.bytes.push_bytes(chunk)
+    s.sha.update(chunk)
+    let _ = std.hot.try_box_put<Staged>(h, move s)
+    0i32
+}
+
+/// Consumes the staged bytes, even on error. The engine handle goes to `out[0]`.
+@export("bl_open")
+pub fn bl_open(h: u64, slots: u32, mut out: [u64]) -> i32 {
+    let .Some(Staged { bytes, sha }) = std.hot.try_box_into_inner<Staged>(h) else { return E_HANDLE }
+    if out.len() < 1u64 || slots > 4096u32 { return E_ARG }
+    let d = sha.finish()
+    match open(move bytes, d, slots.to_u64()) {
+        .Ok(e) => match std.hot.try_box_new<Engine>(move e) {
+            .Ok(x) => { out[0] = x
+                0i32 }
+            .Err(_) => E_ARG
+        }
+        .Err(c) => c
+    }
+}
+
+@export("bl_free")
+pub fn bl_free(h: u64) { let _ = std.hot.try_box_into_inner<Engine>(h) }
+
+/// cfg: d, h, layers, heads, kv_heads, head_dim, vocab, ctx. sha: gguf, tokenizer, config (32 bytes each).
+@export("bl_info")
+pub fn bl_info(h: u64, mut cfg: [u32], mut sha: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let ok = cfg.len() >= 8u64 && sha.len() >= 96u64
+    if ok {
+        let c = e.c
+        let v = [c.d, c.h, c.layers, c.heads, c.kv_heads, c.hd, c.vocab, c.ctx]
+        for i in 0u64..8u64 { cfg[i] = v[i].to_u32() }
+        for i in 0u64..96u64 { sha[i] = e.sha[i] }
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+/// Clears the token tree and binds the run. flags: 1 = make a receipt, 2 = also hash every logit vector (tests).
+@export("bl_begin")
+pub fn bl_begin(h: u64, flags: u32, seed: u32, temp_centi: u32, ids: [u32]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let r = begin(mut e, flags, seed, temp_centi, ids)
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+@export("bl_eval")
+pub fn bl_eval(h: u64, parent: u32, toks: [u32], want: u32) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let r = eval(mut e, parent, toks, want)
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+/// Forgets every node from `keep` on. Lets a caller reuse slots after trying a branch.
+@export("bl_trim")
+pub fn bl_trim(h: u64, keep: u32) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    if keep.to_u64() < e.used { e.used = keep.to_u64() }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    0i32
+}
+
+/// The next token after `node`, from the seed and temperature given to bl_begin.
+@export("bl_choose")
+pub fn bl_choose(h: u64, node: u32) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let n = node.to_u64()
+    let r = if n < e.used && e.tid[n * TOPK] != NONE { sample(e, n, e.seed, e.temp).to_i32() } else { E_ARG }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+@export("bl_top8")
+pub fn bl_top8(h: u64, node: u32, mut ids: [u32], mut p: [f32]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let n = node.to_u64()
+    let ok = n < e.used && ids.len() >= TOPK && p.len() >= TOPK && e.tid[n * TOPK] != NONE
+    if ok {
+        for k in 0u64..TOPK {
+            ids[k] = e.tid[n * TOPK + k]
+            p[k] = e.tp[n * TOPK + k]
+        }
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+/// The (layers + 2) chain links of one step, 32 bytes each. The last one is the step hash.
+@export("bl_chain")
+pub fn bl_chain(h: u64, node: u32, mut out: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let w = (e.c.layers + 2u64) * 32u64
+    let ok = e.hashing && node.to_u64() < e.used && out.len() >= w
+    if ok { for i in 0u64..w { out[i] = e.chain[node.to_u64() * w + i] } }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+@export("bl_root")
+pub fn bl_root(h: u64, mut out: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let ok = out.len() >= 32u64
+    if ok { for i in 0u64..32u64 { out[i] = e.root[i] } }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+/// ln p(tok) under the most recent scored step. A real answer is <= 0, so 1.0 means a bad handle or token.
+@export("bl_logprob")
+pub fn bl_logprob(h: u64, tok: u32) -> f64 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return 1.0 }
+    let r: f64 = if tok.to_u64() < e.c.vocab { logprob(e, tok) } else { 1.0 }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+/// Best token allowed by a bit mask (one bit per token id); lowest id wins a tie. E_ARG if nothing is allowed.
+@export("bl_masked_argmax")
+@overflow(wrap)
+pub fn bl_masked_argmax(h: u64, mask: [u32]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let r = E_ARG
+    let m: f32 = 0.0
+    if mask.len() * 32u64 >= e.c.vocab {
+        for i in 0u64..e.c.vocab {
+            if (mask[i / 32u64] >> (i % 32u64).to_u32()) & 1u32 != 0u32 && (r < 0i32 || e.logits[i] > m) {
+                m = e.logits[i]
+                r = i.to_i32()
+            }
+        }
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+/// Tensor idx: 0 emb, 1 out, 2 out_norm, then 3 + layer * 9 + (attn_norm ffn_norm q k v o gate up down).
+/// out: type (0 F32, 2 Q4_0, 3 Q4_1, 8 Q8_0), rows, cols, byte offset in the file.
+@export("bl_tensor")
+pub fn bl_tensor(h: u64, idx: u32, mut out: [u32]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let ok = idx.to_u64() < e.t.len() && out.len() >= 4u64
+    if ok {
+        let t = e.t[idx.to_u64()]
+        let v = [t.ty.to_u64(), t.rows, t.cols, t.at]
+        for i in 0u64..4u64 { out[i] = v[i].to_u32() }
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+/// The lie: XORs one weight byte in memory. Same call again undoes it. Only weight payload bytes are accepted.
+/// Block scales and offsets are decoded once at open, so flipping them here would silently do nothing: E_ARG.
+@export("bl_poke")
+pub fn bl_poke(h: u64, at: u32, flip: u32) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let ok = flip > 0u32 && flip < 256u32 && payload(e, at.to_u64())
+    if ok { e.g[at.to_u64()] = e.g[at.to_u64()] ^ flip.to_u8() }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+/// Text (UTF-8) to ids. Returns the count, E_FULL if `out` is too small, E_ARG for text this model cannot take.
+@export("bl_encode")
+pub fn bl_encode(h: u64, text: [u8], flags: u32, mut out: [u32]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let r = match encode(e.tok, e.g, text, flags) {
+        .Ok(w) => if w.len() > out.len() { E_FULL } else {
+            for i in 0u64..w.len() { out[i] = w[i] }
+            w.len().to_i32()
+        }
+        .Err(c) => c
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+/// Ids to raw bytes. Returns the byte count, E_FULL if `out` is too small, E_ARG for an unknown id.
+@export("bl_decode")
+pub fn bl_decode(h: u64, ids: [u32], mut out: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let r = match decode(e.tok, e.g, ids) {
+        .Ok(w) => if w.len() > out.len() { E_FULL } else {
+            for i in 0u64..w.len() { out[i] = w[i] }
+            w.len().to_i32()
+        }
+        .Err(c) => c
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    r
+}
+
+// ---------- test hooks: verify_engine.mjs only, never called by the page ----------
+
+/// SHA-256 of every logit vector so far (needs bl_begin flag 2). Independent of the receipt format.
+@export("bl_all")
+pub fn bl_all(h: u64, mut out: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else { return E_HANDLE }
+    let ok = out.len() >= 32u64
+    if ok {
+        let d: [u8; 32] = [0u8; 32]
+        e.all.finish_into(mut d)
+        for i in 0u64..32u64 { out[i] = d[i] }
+    }
+    let _ = std.hot.try_box_put<Engine>(h, move e)
+    if ok { 0i32 } else { E_ARG }
+}
+
+@export("bl_allocs")
+pub fn bl_allocs() -> u64 { std.perf.heap_allocs() }
+
+/// Edge-input probe for the maths functions the engine uses.
+@export("bl_math")
+pub fn bl_math(k: u32, x: [f32], mut out: [f32]) {
+    for i in 0u64..std.num.min(x.len(), out.len()) {
+        out[i] = if k == 0u32 { std.f32.exp(x[i]) } else if k == 1u32 { std.f32.ln(x[i]) } else if k == 2u32 { std.f64.exp(x[i].to_f64()).to_f32() } else if k == 3u32 { std.f64.sin(x[i].to_f64()).to_f32() } else if k == 4u32 { std.f64.cos(x[i].to_f64()).to_f32() } else if k == 5u32 { x[i].sqrt() } else { half(std.f32.to_bits(x[i]) & 0xffffu32) }
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "bl"
+    entry: "bl.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [ Dep { name: "gguf", source: .Blood } ]
+    ffi: Ffi { symbols: ["bl_*"] }
+}

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs every tests/verify_*.mjs that exists, at the same time. A ticket adds a file; it never edits this script.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+. script/env.sh
+log=$(mktemp -d); trap 'rm -rf "$log"' EXIT
+names=(); pids=(); bad=0
+for t in tests/verify_*.mjs; do
+  [ -f "$t" ] || continue
+  node "$t" ${TEST_ARGS---fast} >"$log/$(basename "$t")" 2>&1 &
+  names+=("$t"); pids+=($!)
+done
+[ ${#names[@]} -gt 0 ] || { echo "[test_fast] no tests found"; exit 1; }
+for i in "${!names[@]}"; do
+  if wait "${pids[$i]}"; then s=PASS; else s=FAIL; bad=1; fi
+  echo "[$s] ${names[$i]}"; [ $s = PASS ] || cat "$log/$(basename "${names[$i]}")"
+done
+exit $bad

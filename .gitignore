@@ -1,0 +1,9 @@
+/node_modules/
+/models/
+eng/out/
+.blood/
+eng/.blood/
+test-results/
+playwright-report/
+.claude/prove_it/sessions/
+.claude/prove_it/config.local.json

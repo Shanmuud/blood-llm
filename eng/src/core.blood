@@ -1,0 +1,824 @@
+/// ONE BIT LIAR verified core: GGUF in, logits + hash chain out. No unsafe, no imports, no host maths.
+namespace bl
+
+pub const E_HANDLE: i32 = -1
+pub const E_GGUF: i32 = -2
+pub const E_TENSOR: i32 = -3
+pub const E_FULL: i32 = -4
+/// A NaN or infinity reached a checked point. Same code on every target; nothing is hashed.
+pub const E_NAN: i32 = -5
+pub const E_ARG: i32 = -6
+
+priv const F32: u32 = 0
+priv const Q4_0: u32 = 2
+priv const Q4_1: u32 = 3
+priv const Q8_0: u32 = 8
+priv const BMAX: u64 = 8
+priv const NONE: u32 = 0xffff_ffff
+priv const TOPK: u64 = 8
+/// Bump when any golden hash changes, or when an existing export changes meaning. Adding an export does not bump it.
+pub const ABI: u32 = 1
+pub const RECEIPT_VERSION: u32 = 1
+/// The only scoring mode a receipt may use: every token, prompt included, is scored.
+pub const SCORE_ALL: u32 = 2
+/// "OBL/R/1" and a zero byte: separates these hashes from any other use of SHA-256.
+priv const DOMAIN: [u8; 8] = [79u8, 66u8, 76u8, 47u8, 82u8, 47u8, 49u8, 0u8]
+
+/// Every shape the forward pass needs, read from GGUF metadata. Nothing about a model is hard-coded.
+@derive(Copy)
+pub struct Config {
+    pub d: u64
+    pub h: u64
+    pub layers: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub hd: u64
+    pub vocab: u64
+    pub ctx: u64
+    pub eps: f32
+    pub theta: f32
+}
+
+@derive(Copy)
+struct Tensor {
+    pub ty: u32
+    pub rows: u64
+    pub cols: u64
+    pub at: u64 // byte offset of the data in the GGUF
+    pub s: u64 // first entry in the decoded scale table
+    pub m: u64 // first entry in the decoded offset table (Q4_1 only)
+}
+
+pub struct Engine {
+    pub c: Config
+    pub g: Vec<u8> // the unmodified GGUF; weights are read in place
+    pub t: Vec<Tensor> // emb, out, out_norm, then 9 per layer
+    pub sw: Vec<f32>
+    pub so: Vec<f32>
+    pub cap: u64
+    pub used: u64
+    pub cs: Vec<f32>
+    pub kk: Vec<f32>
+    pub vv: Vec<f32>
+    pub parent: Vec<u32>
+    pub depth: Vec<u32>
+    pub token: Vec<u32>
+    pub path: Vec<u32>
+    pub f: Vec<f32>
+    pub nx: Vec<f32>
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+    pub sm: Vec<f32>
+    pub xq: Vec<i8>
+    pub xs: Vec<f32>
+    pub xt: Vec<i32>
+    pub logits: Vec<f32>
+    pub leaf: Vec<u8>
+    pub chain: Vec<u8> // cap * (layers + 2) * 32
+    pub root: [u8; 32]
+    pub hashing: bool
+    pub sum_all: bool
+    pub all: std.crypto.Sha256 // hash of every logit vector, for the cross-engine test
+    pub tok: Tok
+    pub sha: [u8; 96] // gguf, tokenizer, config
+    pub prompt: Vec<u32>
+    pub seed: u64
+    pub temp: f32
+    pub tid: Vec<u32> // top-8 per node
+    pub tp: Vec<f32>
+}
+
+// ---------- decoding ----------
+
+/// IEEE half to single by integer arithmetic only.
+@overflow(wrap)
+@inline(always)
+pub fn half(h: u32) -> f32 {
+    let s = (h & 0x8000u32) << 16u32
+    let e = (h >> 10u32) & 31u32
+    let m = h & 1023u32
+    if e == 31u32 { return std.f32.from_bits(s | 0x7f80_0000u32 | (m << 13u32)) }
+    if e != 0u32 { return std.f32.from_bits(s | ((e + 112u32) << 23u32) | (m << 13u32)) }
+    // m * 2^-24 is exact; the sign goes on as a bit so -0.0 survives.
+    std.f32.from_bits(s | std.f32.to_bits(m.to_f32() * 5.9604644775390625e-8))
+}
+
+@inline(always)
+priv fn u16_at(g: [u8], at: u64) -> u32 { g[at].to_u32() | (g[at + 1u64].to_u32() << 8u32) }
+
+/// True if any value is NaN or infinite. Works on bits, so no float comparison can hide a NaN.
+@overflow(wrap)
+@inline(never)
+pub fn nonfinite(x: [f32], at: u64, n: u64) -> bool {
+    let v = x[at..at + n]
+    let m = 0u32
+    for i in 0u64..n {
+        let b = std.f32.to_bits(v[i]) & 0x7fff_ffffu32
+        if b > m { m = b }
+    }
+    m >= 0x7f80_0000u32
+}
+
+// ---------- kernels: every float sum has one fixed order ----------
+
+@inline(always)
+@overflow(wrap)
+priv fn fold(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 4> {
+    let r = std.simd.i32x8.to_array(a + b)
+    std.simd.i32x4.from_array([r[0], r[1], r[2], r[3]]) + std.simd.i32x4.from_array([r[4], r[5], r[6], r[7]])
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gemv_q8(w: [u8], sw: [f32], xq: [i8], xs: [f32], mut y: [f32], yo: u64, ys: u64, rows: u64, cols: u64, n: u64) {
+    let nb = cols / 32u64
+    let wv = w[0u64..rows * nb * 34u64]
+    let sv = sw[0u64..rows * nb]
+    let qv = xq[0u64..n * cols]
+    let xv = xs[0u64..n * nb]
+    for r in 0u64..rows {
+        for j in 0u64..n {
+            let acc = std.simd.f32x4.splat(0.0)
+            for b in 0u64..nb {
+                let at = (r * nb + b) * 34u64 + 2u64
+                let xa = j * cols + b * 32u64
+                let p = std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(wv, at)), std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, xa)))
+                let q = std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(wv, at + 16u64)), std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, xa + 16u64)))
+                acc = acc + std.simd.i32x4.to_f32(fold(p, q)) * std.simd.f32x4.splat(sv[r * nb + b] * xv[j * nb + b])
+            }
+            y[yo + j * ys + r] = std.simd.f32x4.reduce_add(acc)
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gemv_q4_0(w: [u8], sw: [f32], xq: [i8], xs: [f32], mut y: [f32], yo: u64, ys: u64, rows: u64, cols: u64, n: u64) {
+    let nb = cols / 32u64
+    let wv = w[0u64..rows * nb * 18u64]
+    let sv = sw[0u64..rows * nb]
+    let qv = xq[0u64..n * cols]
+    let xv = xs[0u64..n * nb]
+    let lo = std.simd.u8x16.splat(15u8)
+    let four = std.simd.u8x16.splat(4u8)
+    let eight = std.simd.i16x16.splat(8i16)
+    for r in 0u64..rows {
+        for j in 0u64..n {
+            let acc = std.simd.f32x4.splat(0.0)
+            for b in 0u64..nb {
+                let raw = std.simd.u8x16.load(wv, (r * nb + b) * 18u64 + 2u64)
+                let xa = j * cols + b * 32u64
+                let p = std.simd.i16x16.madd(std.simd.i16x16.widen_u8(raw & lo) - eight, std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, xa)))
+                let q = std.simd.i16x16.madd(std.simd.i16x16.widen_u8(raw >> four) - eight, std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, xa + 16u64)))
+                acc = acc + std.simd.i32x4.to_f32(fold(p, q)) * std.simd.f32x4.splat(sv[r * nb + b] * xv[j * nb + b])
+            }
+            y[yo + j * ys + r] = std.simd.f32x4.reduce_add(acc)
+        }
+    }
+}
+
+/// Q4_1 weights are q * scale + offset, so each block also adds offset * sum(x). `xt` holds those sums.
+@inline(never)
+@overflow(wrap)
+priv fn gemv_q4_1(w: [u8], sw: [f32], so: [f32], xq: [i8], xs: [f32], xt: [i32], mut y: [f32], yo: u64, ys: u64, rows: u64, cols: u64, n: u64) {
+    let nb = cols / 32u64
+    let wv = w[0u64..rows * nb * 20u64]
+    let sv = sw[0u64..rows * nb]
+    let ov = so[0u64..rows * nb]
+    let qv = xq[0u64..n * cols]
+    let xv = xs[0u64..n * nb]
+    let tv = xt[0u64..n * nb]
+    let lo = std.simd.u8x16.splat(15u8)
+    let four = std.simd.u8x16.splat(4u8)
+    for r in 0u64..rows {
+        for j in 0u64..n {
+            let acc = std.simd.f32x4.splat(0.0)
+            let off: f32 = 0.0
+            for b in 0u64..nb {
+                let raw = std.simd.u8x16.load(wv, (r * nb + b) * 20u64 + 4u64)
+                let xa = j * cols + b * 32u64
+                let p = std.simd.i16x16.madd(std.simd.i16x16.widen_u8(raw & lo), std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, xa)))
+                let q = std.simd.i16x16.madd(std.simd.i16x16.widen_u8(raw >> four), std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, xa + 16u64)))
+                let sx = xv[j * nb + b]
+                acc = acc + std.simd.i32x4.to_f32(fold(p, q)) * std.simd.f32x4.splat(sv[r * nb + b] * sx)
+                off = off + ov[r * nb + b] * sx * tv[j * nb + b].to_f32()
+            }
+            y[yo + j * ys + r] = std.simd.f32x4.reduce_add(acc) + off
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn gemv_f32(w: [u8], x: [f32], mut y: [f32], yo: u64, ys: u64, rows: u64, cols: u64, n: u64) {
+    let wv = w[0u64..rows * cols * 4u64]
+    let xv = x[0u64..n * cols]
+    for r in 0u64..rows {
+        for j in 0u64..n {
+            let acc = std.simd.f32x4.splat(0.0)
+            for i in 0u64..cols / 4u64 {
+                acc = acc + std.simd.f32x4.load(wv, (r * cols + i * 4u64) * 4u64) * std.simd.f32x4.load_slice(xv, j * cols + i * 4u64)
+            }
+            y[yo + j * ys + r] = std.simd.f32x4.reduce_add(acc)
+        }
+    }
+}
+
+/// 8-bit blocks of 32 with one scale each. Callers reject NaN/Inf first (see `nonfinite`).
+@inline(never)
+@overflow(wrap)
+priv fn quant(x: [f32], mut q: [i8], mut sx: [f32], mut st: [i32], n: u64) {
+    let xv = x[0u64..n]
+    for b in 0u64..n / 32u64 {
+        let m = std.simd.f32x4.splat(0.0)
+        for i in 0u64..8u64 {
+            m = std.simd.f32x4.max(m, std.simd.f32x4.abs(std.simd.f32x4.load_slice(xv, b * 32u64 + i * 4u64)))
+        }
+        let s = std.simd.f32x4.reduce_max(m) / 127.0
+        // Below the smallest normal number 1/s can overflow to infinity, so treat the block as zero.
+        let inv: f32 = if s >= 1.17549435e-38 { 1.0 / s } else { 0.0 }
+        sx[b] = s
+        let t = 0i32
+        for i in 0u64..32u64 {
+            let v = xv[b * 32u64 + i] * inv
+            let w = if v < 0.0 { v - 0.5 } else { v + 0.5 }
+            let c = if w > 127.0 { 127.0 } else if w < -127.0 { -127.0 } else { w }
+            let k = c.to_i8()
+            q[b * 32u64 + i] = k
+            t = t + k.to_i32()
+        }
+        st[b] = t
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fdot(a: [f32], ao: u64, b: [f32], bo: u64, n: u64) -> f32 {
+    let acc = std.simd.f32x4.splat(0.0)
+    for i in 0u64..n / 4u64 {
+        acc = acc + std.simd.f32x4.load_slice(a, ao + i * 4u64) * std.simd.f32x4.load_slice(b, bo + i * 4u64)
+    }
+    std.simd.f32x4.reduce_add(acc)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rmsnorm(x: [f32], xo: u64, w: [u8], mut out: [f32], oo: u64, n: u64, eps: f32) {
+    let ss = fdot(x, xo, x, xo, n)
+    let k = std.simd.f32x4.splat(1.0 / (ss / n.to_f32() + eps).sqrt())
+    for i in 0u64..n / 4u64 {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(x, xo + i * 4u64) * k * std.simd.f32x4.load(w, i * 16u64), mut out, oo + i * 4u64)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rope(mut v: [f32], off: u64, cs: [f32], pos: u64, hd: u64) {
+    for i in 0u64..hd / 2u64 {
+        let c = cs[pos * hd + i * 2u64]
+        let s = cs[pos * hd + i * 2u64 + 1u64]
+        let a = v[off + i * 2u64]
+        let b = v[off + i * 2u64 + 1u64]
+        v[off + i * 2u64] = a * c - b * s
+        v[off + i * 2u64 + 1u64] = a * s + b * c
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn attend(c: Config, qq: [f32], qo: u64, kk: [f32], vv: [f32], path: [u32], np: u64, base: u64, mut att: [f32], ao: u64, mut p: [f32]) {
+    let hd = c.hd
+    let kvd = c.kv_heads * hd
+    let rep = c.heads / c.kv_heads
+    let scale = 1.0 / hd.to_f32().sqrt()
+    for h in 0u64..c.heads {
+        let kh = h / rep * hd
+        let mx: f32 = -1.0e30
+        for i in 0u64..np {
+            let s = fdot(qq, qo + h * hd, kk, (base + path[i].to_u64()) * kvd + kh, hd) * scale
+            p[i] = s
+            if s > mx { mx = s }
+        }
+        let sum: f32 = 0.0
+        for i in 0u64..np {
+            let e = std.f32.exp(p[i] - mx)
+            p[i] = e
+            sum += e
+        }
+        for i in 0u64..hd { att[ao + h * hd + i] = 0.0 }
+        for i in 0u64..np {
+            let w = std.simd.f32x4.splat(p[i] / sum)
+            let o = (base + path[i].to_u64()) * kvd + kh
+            for j in 0u64..hd / 4u64 {
+                let at = ao + h * hd + j * 4u64
+                std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(att, at) + w * std.simd.f32x4.load_slice(vv, o + j * 4u64), mut att, at)
+            }
+        }
+    }
+}
+
+// ---------- loading ----------
+
+priv fn meta_u(g: [u8], key: str, dflt: u64) -> u64 {
+    if gguf.find_kv(g, key) is .Some(e) {
+        if e.as_u32(g) is .Some(v) { return v.to_u64() }
+    }
+    dflt
+}
+
+priv fn meta_f(g: [u8], key: str, dflt: f32) -> f32 {
+    if gguf.find_kv(g, key) is .Some(e) {
+        if e.as_f32(g) is .Some(v) { return v }
+    }
+    dflt
+}
+
+priv fn row_bytes(ty: u32, cols: u64) -> u64 {
+    if ty == F32 { return cols * 4u64 }
+    if cols % 32u64 != 0u64 { return 0u64 }
+    if ty == Q4_0 { return cols / 32u64 * 18u64 }
+    if ty == Q4_1 { return cols / 32u64 * 20u64 }
+    if ty == Q8_0 { return cols / 32u64 * 34u64 }
+    0u64
+}
+
+/// Finds one tensor, checks type, shape and bounds, and decodes its half-float scales.
+priv fn add_tensor(mut e: Engine, info: gguf.Info, name: str, rows: u64, cols: u64) -> bool {
+    let .Some(ti) = gguf.find_tensor(e.g, info, name) else { return false }
+    let .Some(sp) = gguf.tensor_data_span(info, ti) else { return false }
+    let rb = row_bytes(ti.elem_type, cols)
+    let have = if ti.n_dims > 1u32 { ti.dims[1] } else { 1u64 }
+    if rb == 0u64 || ti.dims[0] != cols || have != rows || sp.len < rb * rows || sp.offset + rb * rows > e.g.len() { return false }
+    if cols % 4u64 != 0u64 { return false }
+    let t = Tensor { ty: ti.elem_type, rows, cols, at: sp.offset, s: e.sw.len(), m: e.so.len() }
+    if t.ty != F32 {
+        let bb = rb / (cols / 32u64)
+        for b in 0u64..rows * cols / 32u64 {
+            e.sw.push(half(u16_at(e.g, t.at + b * bb)))
+            if t.ty == Q4_1 { e.so.push(half(u16_at(e.g, t.at + b * bb + 2u64))) }
+        }
+        if nonfinite(e.sw, t.s, rows * cols / 32u64) { return false }
+        if t.ty == Q4_1 && nonfinite(e.so, t.m, rows * cols / 32u64) { return false }
+    }
+    e.t.push(t)
+    true
+}
+
+pub fn open(move g: Vec<u8>, gguf_sha: [u8], slots: u64) -> Result<Engine, i32> {
+    let info = gguf.inspect(g, g.len())
+    if !info.is_ok() { return .Err(E_GGUF) }
+    let d = meta_u(g, "llama.embedding_length", 0u64)
+    let heads = meta_u(g, "llama.attention.head_count", 0u64)
+    let kvh = meta_u(g, "llama.attention.head_count_kv", heads)
+    let layers = meta_u(g, "llama.block_count", 0u64)
+    let h = meta_u(g, "llama.feed_forward_length", 0u64)
+    let .Some(te) = gguf.find_tensor(g, info, "token_embd.weight") else { return .Err(E_TENSOR) }
+    if d == 0u64 || heads == 0u64 || kvh == 0u64 || layers == 0u64 || h == 0u64 || layers > 512u64 || d > 65536u64 || h > 262144u64 || te.n_dims != 2u32 || te.dims[1] == 0u64 || te.dims[1] > 262144u64 { return .Err(E_GGUF) }
+    if d % heads != 0u64 || heads % kvh != 0u64 || d / heads % 4u64 != 0u64 { return .Err(E_GGUF) }
+    let c = Config {
+        d, h, layers, heads, kv_heads: kvh, hd: d / heads, vocab: te.dims[1],
+        ctx: meta_u(g, "llama.context_length", 2048u64),
+        eps: meta_f(g, "llama.attention.layer_norm_rms_epsilon", 0.00001),
+        theta: meta_f(g, "llama.rope.freq_base", 10000.0),
+    }
+    let cap = std.num.max(slots, BMAX)
+    let kvd = kvh * c.hd
+    let w = std.num.max(d, h)
+    let sha: [u8; 96] = [0u8; 96]
+    let ts = tokenizer_hash(g)
+    let ch = config_hash(c)
+    for i in 0u64..32u64 {
+        sha[i] = gguf_sha[i]
+        sha[32u64 + i] = ts[i]
+        sha[64u64 + i] = ch[i]
+    }
+    let tok = tok_open(g)
+    let e = Engine {
+        c, g, t: Vec.with_capacity<Tensor>(3u64 + layers * 9u64), sw: Vec.new<f32>(), so: Vec.new<f32>(),
+        cap, used: 0u64,
+        cs: Vec.filled<f32>(cap * c.hd, 0.0),
+        kk: Vec.filled<f32>(cap * layers * kvd, 0.0), vv: Vec.filled<f32>(cap * layers * kvd, 0.0),
+        parent: Vec.filled<u32>(cap, NONE), depth: Vec.filled<u32>(cap, 0u32), token: Vec.filled<u32>(cap, 0u32), path: Vec.filled<u32>(cap, 0u32),
+        f: Vec.filled<f32>(BMAX * d, 0.0), nx: Vec.filled<f32>(BMAX * w, 0.0), a: Vec.filled<f32>(BMAX * w, 0.0), b: Vec.filled<f32>(BMAX * w, 0.0),
+        sm: Vec.filled<f32>(cap, 0.0),
+        xq: Vec.filled<i8>(BMAX * w, 0i8), xs: Vec.filled<f32>(BMAX * w / 32u64 + 1u64, 0.0), xt: Vec.filled<i32>(BMAX * w / 32u64 + 1u64, 0i32),
+        logits: Vec.filled<f32>(c.vocab, 0.0),
+        leaf: Vec.filled<u8>(BMAX * (layers + 1u64) * 32u64, 0u8), chain: Vec.filled<u8>(cap * (layers + 2u64) * 32u64, 0u8),
+        root: [0u8; 32], hashing: true, sum_all: false, all: std.crypto.Sha256.new(),
+        tok: move tok, sha, prompt: Vec.new<u32>(), seed: 0u64, temp: 0.0,
+        tid: Vec.filled<u32>(cap * TOPK, NONE), tp: Vec.filled<f32>(cap * TOPK, 0.0),
+    }
+    if !add_tensor(mut e, info, "token_embd.weight", c.vocab, d) { return .Err(E_TENSOR) }
+    if gguf.find_tensor(e.g, info, "output.weight") is .Some(_) {
+        if !add_tensor(mut e, info, "output.weight", c.vocab, d) { return .Err(E_TENSOR) }
+    } else {
+        let tied = e.t[0]
+        e.t.push(tied)
+    }
+    if !add_tensor(mut e, info, "output_norm.weight", 1u64, d) { return .Err(E_TENSOR) }
+    for l in 0u64..layers {
+        if !add_tensor(mut e, info, "blk.${l}.attn_norm.weight", 1u64, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.ffn_norm.weight", 1u64, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.attn_q.weight", d, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.attn_k.weight", kvd, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.attn_v.weight", kvd, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.attn_output.weight", d, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.ffn_gate.weight", h, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.ffn_up.weight", h, d) { return .Err(E_TENSOR) }
+        if !add_tensor(mut e, info, "blk.${l}.ffn_down.weight", d, h) { return .Err(E_TENSOR) }
+    }
+    // rmsnorm reads raw f32 bytes, so every norm tensor must be F32: the final one and two per layer.
+    if e.t[2].ty != F32 { return .Err(E_TENSOR) }
+    for l in 0u64..layers {
+        if e.t[3u64 + l * 9u64].ty != F32 || e.t[4u64 + l * 9u64].ty != F32 { return .Err(E_TENSOR) }
+    }
+    let ln = std.f64.ln(c.theta.to_f64())
+    for p in 0u64..cap {
+        for i in 0u64..c.hd / 2u64 {
+            let x = p.to_f64() * std.f64.exp(0.0 - ln * i.to_f64() / (c.hd / 2u64).to_f64())
+            e.cs[p * c.hd + i * 2u64] = std.f64.cos(x).to_f32()
+            e.cs[p * c.hd + i * 2u64 + 1u64] = std.f64.sin(x).to_f32()
+        }
+    }
+    .Ok(move e)
+}
+
+// ---------- hashing ----------
+
+@overflow(wrap)
+priv fn put32(mut b: [u8], at: u64, v: u32) {
+    b[at] = (v & 255u32).to_u8()
+    b[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    b[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    b[at + 3u64] = (v >> 24u32).to_u8()
+}
+
+/// Feeds f32 values as little-endian bytes.
+@overflow(wrap)
+@inline(never)
+priv fn feed(mut h: std.crypto.Sha256, x: [f32], at: u64, n: u64) {
+    let b: [u8; 256] = [0u8; 256]
+    let i: u64 = 0
+    while i < n {
+        let k = std.num.min(64u64, n - i)
+        for j in 0u64..k { put32(mut b, j * 4u64, std.f32.to_bits(x[at + i + j])) }
+        h.update(b[0u64..k * 4u64])
+        i += k
+    }
+}
+
+priv fn put_digest(mut h: std.crypto.Sha256, mut out: [u8], at: u64) {
+    let d = h.finish()
+    for i in 0u64..32u64 { out[at + i] = d[i] }
+}
+
+/// Starts a run. The canonical commitment is built here, never by the page:
+/// DOMAIN, version, abi, scoring mode, gguf / tokenizer / config hashes, seed, temperature in hundredths, prompt length, prompt ids.
+@overflow(wrap)
+pub fn begin(mut e: Engine, flags: u32, seed: u32, temp_centi: u32, ids: [u32]) -> i32 {
+    if temp_centi > 1000u32 || ids.len() > e.cap || (flags & 1u32 != 0u32 && ids.len() == 0u64) { return E_ARG }
+    for i in 0u64..ids.len() { if ids[i].to_u64() >= e.c.vocab { return E_ARG } }
+    e.used = 0u64
+    e.hashing = flags & 1u32 != 0u32
+    e.sum_all = flags & 2u32 != 0u32
+    e.all = std.crypto.Sha256.new()
+    e.seed = seed.to_u64()
+    e.temp = temp_centi.to_f32() / 100.0
+    e.prompt.clear()
+    let h = std.crypto.Sha256.new()
+    let w: [u8; 4] = [0u8; 4]
+    h.update(DOMAIN)
+    let head = [RECEIPT_VERSION, ABI, SCORE_ALL]
+    for i in 0u64..3u64 {
+        put32(mut w, 0u64, head[i])
+        h.update(w)
+    }
+    h.update(e.sha)
+    let run = [seed, temp_centi, ids.len().to_u32()]
+    for i in 0u64..3u64 {
+        put32(mut w, 0u64, run[i])
+        h.update(w)
+    }
+    for i in 0u64..ids.len() {
+        e.prompt.push(ids[i])
+        put32(mut w, 0u64, ids[i])
+        h.update(w)
+    }
+    e.root = h.finish()
+    0i32
+}
+
+/// SHA-256 over the canonical config words.
+pub fn config_hash(c: Config) -> [u8; 32] {
+    let b: [u8; 40] = [0u8; 40]
+    let v = [c.d.to_u32(), c.h.to_u32(), c.layers.to_u32(), c.heads.to_u32(), c.kv_heads.to_u32(), c.hd.to_u32(), c.vocab.to_u32(), c.ctx.to_u32(), std.f32.to_bits(c.eps), std.f32.to_bits(c.theta)]
+    for i in 0u64..10u64 { put32(mut b, i * 4u64, v[i]) }
+    std.crypto.sha256(b)
+}
+
+pub fn tokenizer_hash(g: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let info = gguf.inspect(g, g.len())
+    let it = gguf.KvIter.new(info)
+    while it.next(g) is .Some(kv) {
+        let .Some(key) = kv.key.slice(g) else { break }
+        if !key.starts_with(std.bytes.of_str("tokenizer.")) { continue }
+        let .Some(end) = gguf.skip_value(g, kv.value_offset, kv.value_type) else { break }
+        h.update(key)
+        h.update(g[kv.value_offset..end])
+    }
+    h.finish()
+}
+
+// ---------- forward ----------
+
+@inline(never)
+@overflow(wrap)
+priv fn mat(g: [u8], sw: [f32], so: [f32], t: Tensor, x: [f32], xq: [i8], xs: [f32], xt: [i32], mut y: [f32], yo: u64, ys: u64, n: u64) {
+    let w = g[t.at..t.at + row_bytes(t.ty, t.cols) * t.rows]
+    if t.ty == F32 {
+        gemv_f32(w, x, mut y, yo, ys, t.rows, t.cols, n)
+        return
+    }
+    let nb = t.rows * t.cols / 32u64
+    let s = sw[t.s..t.s + nb]
+    if t.ty == Q8_0 { gemv_q8(w, s, xq, xs, mut y, yo, ys, t.rows, t.cols, n) }
+    if t.ty == Q4_0 { gemv_q4_0(w, s, xq, xs, mut y, yo, ys, t.rows, t.cols, n) }
+    if t.ty == Q4_1 { gemv_q4_1(w, s, so[t.m..t.m + nb], xq, xs, xt, mut y, yo, ys, t.rows, t.cols, n) }
+}
+
+@overflow(wrap)
+priv fn embed(e: Engine, tok: u64, mut f: [f32], fo: u64) {
+    let t = e.t[0]
+    let g: [u8] = e.g
+    if t.ty == F32 {
+        for i in 0u64..t.cols {
+            let a = t.at + (tok * t.cols + i) * 4u64
+            f[fo + i] = std.f32.from_bits(g[a].to_u32() | (g[a + 1u64].to_u32() << 8u32) | (g[a + 2u64].to_u32() << 16u32) | (g[a + 3u64].to_u32() << 24u32))
+        }
+        return
+    }
+    let nb = t.cols / 32u64
+    let bb = row_bytes(t.ty, 32u64)
+    for b in 0u64..nb {
+        let at = t.at + (tok * nb + b) * bb
+        let s = e.sw[t.s + tok * nb + b]
+        for i in 0u64..32u64 {
+            if t.ty == Q8_0 {
+                let v = g[at + 2u64 + i].to_i32()
+                f[fo + b * 32u64 + i] = (if v > 127i32 { v - 256i32 } else { v }).to_f32() * s
+            } else {
+                let by = g[at + bb - 16u64 + i % 16u64].to_i32()
+                let q = if i < 16u64 { by & 15i32 } else { by >> 4i32 }
+                f[fo + b * 32u64 + i] = if t.ty == Q4_0 { (q - 8i32).to_f32() * s } else { q.to_f32() * s + e.so[t.m + tok * nb + b] }
+            }
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn layer(mut e: Engine, l: u64, first: u64, n: u64, np0: u64) -> bool {
+    let c = e.c
+    let d = c.d
+    let kvd = c.kv_heads * c.hd
+    let o = 3u64 + l * 9u64
+    let base = l * e.cap
+    let kb = (base + first) * kvd
+    let an = e.t[o]
+    for j in 0u64..n { rmsnorm(e.f, j * d, e.g[an.at..an.at + d * 4u64], mut e.nx, j * d, d, c.eps) }
+    let tq = e.t[o + 2u64]
+    let tk = e.t[o + 3u64]
+    let tv = e.t[o + 4u64]
+    if nonfinite(e.nx, 0u64, n * d) { return false }
+    quant(e.nx, mut e.xq, mut e.xs, mut e.xt, n * d / 32u64 * 32u64)
+    mat(e.g, e.sw, e.so, tq, e.nx, e.xq, e.xs, e.xt, mut e.a, 0u64, d, n)
+    mat(e.g, e.sw, e.so, tk, e.nx, e.xq, e.xs, e.xt, mut e.kk, kb, kvd, n)
+    mat(e.g, e.sw, e.so, tv, e.nx, e.xq, e.xs, e.xt, mut e.vv, kb, kvd, n)
+    for j in 0u64..n {
+        let pos = np0 + j
+        for i in 0u64..c.heads { rope(mut e.a, j * d + i * c.hd, e.cs, pos, c.hd) }
+        for i in 0u64..c.kv_heads { rope(mut e.kk, kb + j * kvd + i * c.hd, e.cs, pos, c.hd) }
+    }
+    for j in 0u64..n { attend(c, e.a, j * d, e.kk, e.vv, e.path, np0 + j + 1u64, base, mut e.b, j * d, mut e.sm) }
+    if nonfinite(e.b, 0u64, n * d) { return false }
+    quant(e.b, mut e.xq, mut e.xs, mut e.xt, n * d / 32u64 * 32u64)
+    mat(e.g, e.sw, e.so, e.t[o + 5u64], e.b, e.xq, e.xs, e.xt, mut e.a, 0u64, d, n)
+    for i in 0u64..n * d { e.f[i] = e.f[i] + e.a[i] }
+    let fnm = e.t[o + 1u64]
+    for j in 0u64..n { rmsnorm(e.f, j * d, e.g[fnm.at..fnm.at + d * 4u64], mut e.nx, j * d, d, c.eps) }
+    if nonfinite(e.nx, 0u64, n * d) { return false }
+    quant(e.nx, mut e.xq, mut e.xs, mut e.xt, n * d / 32u64 * 32u64)
+    mat(e.g, e.sw, e.so, e.t[o + 6u64], e.nx, e.xq, e.xs, e.xt, mut e.a, 0u64, c.h, n)
+    mat(e.g, e.sw, e.so, e.t[o + 7u64], e.nx, e.xq, e.xs, e.xt, mut e.b, 0u64, c.h, n)
+    for i in 0u64..n * c.h { e.a[i] = e.a[i] / (1.0 + std.f32.exp(0.0 - e.a[i])) * e.b[i] }
+    if nonfinite(e.a, 0u64, n * c.h) { return false }
+    quant(e.a, mut e.xq, mut e.xs, mut e.xt, n * c.h / 32u64 * 32u64)
+    mat(e.g, e.sw, e.so, e.t[o + 8u64], e.a, e.xq, e.xs, e.xt, mut e.b, 0u64, d, n)
+    for i in 0u64..n * d { e.f[i] = e.f[i] + e.b[i] }
+    !nonfinite(e.f, 0u64, n * d)
+}
+
+/// Turns the residual at `off` into logits.
+@overflow(wrap)
+priv fn head(mut e: Engine, off: u64) -> bool {
+    let c = e.c
+    let nm = e.t[2]
+    rmsnorm(e.f, off, e.g[nm.at..nm.at + c.d * 4u64], mut e.nx, 0u64, c.d, c.eps)
+    if nonfinite(e.nx, 0u64, c.d) { return false }
+    quant(e.nx, mut e.xq, mut e.xs, mut e.xt, c.d / 32u64 * 32u64)
+    mat(e.g, e.sw, e.so, e.t[1], e.nx, e.xq, e.xs, e.xt, mut e.logits, 0u64, c.vocab, 1u64)
+    !nonfinite(e.logits, 0u64, c.vocab)
+}
+
+/// Evaluates up to 8 tokens after `parent` (NONE = start). One token and eight tokens run the same code.
+/// want: 0 = no logits, 1 = logits for the last token, 2 = logits for every token. Returns the last node.
+/// With hashing on, want must be SCORE_ALL and the first tokens must be the committed prompt, so a
+/// receipt that depends on the caller's scoring mode cannot be made.
+@overflow(wrap)
+pub fn eval(mut e: Engine, parent: u32, toks: [u32], want: u32) -> i32 {
+    let c = e.c
+    let n = toks.len()
+    if n == 0u64 || n > BMAX { return E_ARG }
+    if parent != NONE && parent.to_u64() >= e.used { return E_ARG }
+    let first = e.used
+    let np0 = if parent == NONE { 0u64 } else { e.depth[parent.to_u64()].to_u64() + 1u64 }
+    if first + n > e.cap || np0 + n > c.ctx { return E_FULL }
+    if want > 2u32 || (e.hashing && want != SCORE_ALL) { return E_ARG }
+    for j in 0u64..n {
+        if toks[j].to_u64() >= c.vocab { return E_ARG }
+        if e.hashing && np0 + j < e.prompt.len() && toks[j] != e.prompt[np0 + j] { return E_ARG }
+    }
+    let k = np0
+    let at = parent
+    while k > 0u64 {
+        k = k - 1u64
+        e.path[k] = at
+        at = e.parent[at.to_u64()]
+    }
+    for j in 0u64..n {
+        e.path[np0 + j] = (first + j).to_u32()
+        embed(e, toks[j].to_u64(), mut e.f, j * c.d)
+    }
+    let lv = c.layers + 1u64
+    for l in 0u64..c.layers {
+        if !layer(mut e, l, first, n, np0) { return E_NAN }
+        if e.hashing {
+            for j in 0u64..n {
+                let h = std.crypto.Sha256.new()
+                feed(mut h, e.f, j * c.d, c.d)
+                put_digest(mut h, mut e.leaf, (j * lv + l) * 32u64)
+            }
+        }
+    }
+    for j in 0u64..n {
+        let nd = first + j
+        e.parent[nd] = if j == 0u64 { parent } else { (nd - 1u64).to_u32() }
+        e.depth[nd] = (np0 + j).to_u32()
+        e.token[nd] = toks[j]
+        // Slots are reused, so an old run's choices must not survive in an unscored node.
+        for k in 0u64..TOPK {
+            e.tid[nd * TOPK + k] = NONE
+            e.tp[nd * TOPK + k] = 0.0
+        }
+        let on = want == 2u32 || (want == 1u32 && j + 1u64 == n)
+        if on {
+            if !head(mut e, j * c.d) { return E_NAN }
+            top8(mut e, nd)
+        }
+        if e.hashing {
+            let h = std.crypto.Sha256.new()
+            if on { feed(mut h, e.logits, 0u64, c.vocab) }
+            put_digest(mut h, mut e.leaf, (j * lv + c.layers) * 32u64)
+            link(mut e, nd, j)
+        }
+        if on && e.sum_all { feed(mut e.all, e.logits, 0u64, c.vocab) }
+    }
+    e.used = first + n
+    (e.used - 1u64).to_i32()
+}
+
+/// chain[0] = H(previous step, token, position); chain[l+1] = H(chain[l], leaf[l]); the last one is the step hash.
+@overflow(wrap)
+priv fn link(mut e: Engine, nd: u64, j: u64) {
+    let lv = e.c.layers + 1u64
+    let w = lv + 1u64
+    let h = std.crypto.Sha256.new()
+    if e.depth[nd] == 0u32 {
+        h.update(e.root)
+    } else {
+        let p = (e.parent[nd].to_u64() * w + lv) * 32u64
+        h.update(e.chain[p..p + 32u64])
+    }
+    let b: [u8; 8] = [0u8; 8]
+    put32(mut b, 0u64, e.token[nd])
+    put32(mut b, 4u64, e.depth[nd])
+    h.update(b)
+    put_digest(mut h, mut e.chain, nd * w * 32u64)
+    for l in 0u64..lv {
+        let g = std.crypto.Sha256.new()
+        let p = (nd * w + l) * 32u64
+        g.update(e.chain[p..p + 32u64])
+        let q = (j * lv + l) * 32u64
+        g.update(e.leaf[q..q + 32u64])
+        put_digest(mut g, mut e.chain, p + 32u64)
+    }
+}
+
+// ---------- choosing ----------
+
+/// Lowest token id wins ties, so the choice never depends on scan order.
+@overflow(wrap)
+pub fn argmax(x: [f32]) -> u32 {
+    let m: u64 = 0
+    for i in 1u64..x.len() { if x[i] > x[m] { m = i } }
+    m.to_u32()
+}
+
+/// Top 8 tokens with softmax probabilities, stored per node so a click can show them later.
+@overflow(wrap)
+priv fn top8(mut e: Engine, nd: u64) {
+    let o = nd * TOPK
+    let n: u64 = 0
+    let low: f32 = -3.4e38
+    for i in 0u64..e.c.vocab {
+        let v = e.logits[i]
+        if n == TOPK && v <= low { continue }
+        let k = if n < TOPK { n } else { TOPK - 1u64 }
+        while k > 0u64 && e.tp[o + k - 1u64] < v {
+            e.tp[o + k] = e.tp[o + k - 1u64]
+            e.tid[o + k] = e.tid[o + k - 1u64]
+            k = k - 1u64
+        }
+        e.tp[o + k] = v
+        e.tid[o + k] = i.to_u32()
+        if n < TOPK { n += 1u64 }
+        low = e.tp[o + n - 1u64]
+    }
+    let mx = e.tp[o]
+    let z = log_sum(e.logits, mx)
+    for k in 0u64..n { e.tp[o + k] = std.f64.exp((e.tp[o + k] - mx).to_f64() - z).to_f32() }
+}
+
+/// ln(sum(exp(x - mx))) in Blood arithmetic, one fixed order.
+@overflow(wrap)
+@inline(never)
+priv fn log_sum(x: [f32], mx: f32) -> f64 {
+    let s: f64 = 0.0
+    for i in 0u64..x.len() { s += std.f32.exp(x[i] - mx).to_f64() }
+    std.f64.ln(s)
+}
+
+pub fn logprob(e: Engine, tok: u32) -> f64 {
+    let mx = e.logits[argmax(e.logits).to_u64()]
+    (e.logits[tok.to_u64()] - mx).to_f64() - log_sum(e.logits, mx)
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    let a = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let b = (a ^ (a >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    b ^ (b >> 31u64)
+}
+
+/// Samples from the node's top 8 with 32-bit integer weights. temp <= 0 is greedy.
+@overflow(wrap)
+pub fn sample(e: Engine, nd: u64, seed: u64, temp: f32) -> u32 {
+    let o = nd * TOPK
+    if !(temp > 0.0) { return e.tid[o] }
+    let w: [u64; 8] = [0u64; 8]
+    let tot: u64 = 0
+    let l0 = std.f32.ln(e.tp[o])
+    for k in 0u64..TOPK {
+        if e.tid[o + k] == NONE || !(e.tp[o + k] > 0.0) { break }
+        w[k] = (std.f32.exp((std.f32.ln(e.tp[o + k]) - l0) / temp) * 4294967295.0).to_u64()
+        tot += w[k]
+    }
+    // Every weight can round to 0 or the node can be unscored; never divide by zero.
+    if tot == 0u64 { return e.tid[o] }
+    // Scale, never "% tot": a remainder jumps when tot moves by 1, so one flipped bit would reroll every word.
+    // tot < 2^35 and the draw is 29 bits, so the product fits in 64 bits.
+    let r = ((mix(seed ^ mix(e.depth[nd].to_u64())) >> 35u64) * tot) >> 29u64
+    for k in 0u64..TOPK {
+        if r < w[k] { return e.tid[o + k] }
+        r = r - w[k]
+    }
+    e.tid[o]
+}
+
+// ---------- tampering ----------
+
+/// True if byte `at` of the GGUF is a weight the forward pass reads in place (not a block scale or offset).
+@overflow(wrap)
+pub fn payload(e: Engine, at: u64) -> bool {
+    for i in 0u64..e.t.len() {
+        let t = e.t[i]
+        let rb = row_bytes(t.ty, t.cols)
+        if at < t.at || at >= t.at + rb * t.rows { continue }
+        if t.ty == F32 { return true }
+        let bb = row_bytes(t.ty, 32u64)
+        return (at - t.at) % bb >= (if t.ty == Q4_1 { 4u64 } else { 2u64 })
+    }
+    false
+}

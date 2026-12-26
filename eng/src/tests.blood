@@ -1,0 +1,58 @@
+/// Pure-function tests. Whole-model checks live in tests/verify_engine.mjs.
+namespace bl
+
+test "abi and receipt constants are frozen" {
+    assert bl_abi() == 1u32
+    assert RECEIPT_VERSION == 1u32
+    assert SCORE_ALL == 2u32
+    assert E_NAN == -5i32
+    assert E_ARG == -6i32
+}
+
+test "half decodes signed zero, subnormal, one and infinity" {
+    assert std.f32.to_bits(half(0x8000u32)) == 0x8000_0000u32
+    assert std.f32.to_bits(half(0x0001u32)) == 0x3380_0000u32
+    assert half(0x3c00u32) == 1.0
+    assert std.f32.to_bits(half(0x7c00u32)) == 0x7f80_0000u32
+}
+
+test "argmax gives a tie to the lowest id" {
+    let x: [f32; 4] = [1.0, 3.0, 3.0, 2.0]
+    assert argmax(x) == 1u32
+}
+
+test "nonfinite sees infinity and a NaN payload" {
+    let x = [1.0f32, std.f32.from_bits(0xffc1_2345u32)]
+    assert nonfinite(x, 0u64, 2u64)
+    assert !nonfinite(x, 0u64, 1u64)
+    let y = [std.f32.from_bits(0x7f80_0000u32)]
+    assert nonfinite(y, 0u64, 1u64)
+}
+
+test "a file that is not a GGUF gives E_GGUF" {
+    let g: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let sha: [u8; 32] = [0u8; 32]
+    match open(move g, sha, 8u64) {
+        .Ok(_) => { assert false }
+        .Err(c) => { assert c == E_GGUF }
+    }
+}
+
+test "a bad handle gives E_HANDLE" {
+    let ids = [1u32]
+    assert bl_eval(12345u64, 0u32, ids, 0u32) == E_HANDLE
+    assert bl_choose(12345u64, 0u32) == E_HANDLE
+}
+
+test "words split the way SmolLM2 splits them" {
+    let ends = [3u64, 7u64, 8u64, 9u64, 11u64]
+    let x = std.bytes.of_str("I'm sure42 !")
+    assert word_end(x, 0u64) == 1u64
+    assert word_end(x, 1u64) == ends[0]
+    assert word_end(x, 3u64) == 8u64
+    assert word_end(x, 8u64) == ends[3]
+    assert word_end(x, 10u64) == 12u64
+    // Two spaces: before a letter the second one joins the word; before a digit both stay together.
+    assert word_end(std.bytes.of_str("  a"), 0u64) == 1u64
+    assert word_end(std.bytes.of_str("  7"), 0u64) == 2u64
+}

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# The full local gate: Blood tests, a fresh build, the machine-code gate, then every verify_*.mjs in full.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+. script/env.sh
+command -v blood >/dev/null || { echo "[test] FAILED: blood is not installed" >&2; exit 2; }
+node script/fetch_models.mjs
+before=$(cat web/wasm/*.wasm web/wasm/manifest.json | cksum)
+(cd eng && blood pkg fetch && blood test && blood check && blood lint)
+bash script/build_wasm.sh
+[ "$before" = "$(cat web/wasm/*.wasm web/wasm/manifest.json | cksum)" ] || echo "[test] note: web/wasm changed; commit it if eng/ changed"
+# Native replayer and shared library: the first is compared with WASM, both go through the gate.
+case "$(uname -s)" in Darwin) exe=bl lib=native.dylib ;; Linux) exe=bl lib=native.so ;; *) exe=bl.exe lib=native.dll ;; esac
+(
+  cd eng
+  blood build bl.main --release --opt 3 --lto thin -o "out/$exe"
+  blood build bl --emit cdylib --release --opt 3 --lto thin -o "out/$lib"
+)
+bash script/gate
+TEST_ARGS= bash script/test_fast
+echo "[test] ALL PASSED"
