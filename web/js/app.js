@@ -57,6 +57,7 @@ function headlineFor({ code, reason, cause, step }, { words, sameWords }) {
   if (code === 'unsupported_model') {
     return { unknown_id: "This link uses a model this page doesn't have.", file_hash: "The model didn't download correctly. Try again." }[reason] ?? NO_JUDGE
   }
+  if (code === 'inconclusive' && reason === 'model_fetch') return ENGINE_ERRORS.model_fetch
   return NEUTRAL
 }
 
@@ -121,9 +122,14 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
 
   // ---- engine: one worker, one job at a time -----------------------------------------------------------------
   let engine = null, manifest = null, loaded = null, started = null, chain = Promise.resolve()
-  let onToken = null, onProgress = null
+  let onToken = null, onProgress = null, cancels = 0
   const queue = job => {
-    const run = chain.then(job)
+    const born = cancels
+    // A job cancelled while still waiting its turn never starts.
+    const run = chain.then(() => {
+      if (born !== cancels) throw Object.assign(new Error('cancelled'), { code: 'cancelled' })
+      return job()
+    })
     chain = run.catch(() => {})
     return run
   }
@@ -133,7 +139,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     engine.on('token', event => onToken?.(event))
     engine.on('progress', event => onProgress?.(event))
     manifest = await engine.manifest()
-  })()
+  })().catch(error => {
+    started = null // the next attempt starts over
+    throw error
+  })
   const modelFor = id => manifest?.models.find(m => m.model_id === id)
   /** Call inside queue(). Loading replaces the model in use. */
   async function use(id) {
@@ -143,7 +152,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
     if (!loaded.selftest_ok) throw Object.assign(new Error('self-test failed'), { code: 'selftest' })
   }
-  const cancel = () => engine?.cancel()
+  const cancel = () => {
+    cancels++
+    engine?.cancel()
+  }
 
   // ---- the recorded round, and the takeover that re-runs it live ----------------------------------------------
   let demo = null, demoRequest = null
@@ -154,7 +166,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
 
   const live = { status: 'pending', story: null, run: null }
   function takeover() {
-    return live.run ??= (async () => {
+    return live.run ??= (async function replayRecording() {
       try {
         await getDemo()
         await startEngine()
@@ -166,7 +178,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         if (replay.receipt.final !== demo.honest.final) throw new Error('the live run differs from the recording')
         Object.assign(live, { status: 'ok', story: replay })
       } catch (error) {
-        if (error?.code === 'cancelled') { live.run = null; return }
+        if (error?.code === 'cancelled') { live.run = null; return takeover() }
         live.status = 'off'
       }
       // Only the label changes: nothing moves and nothing reloads.
@@ -244,7 +256,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') playScreen({ focus: false }) })
       return
     }
-    const status = el('p', { id: 'play-status' })
+    // Each control that starts a model job has its status line beside it, where the visitor is looking.
+    const ownStatus = el('p', { id: 'own-status' }), modelStatus = el('p', { id: 'model-status' })
     const promptLen = play.story.receipt.prompt_ids.length
 
     const first = el('section', { class: 'panel' }, play.fork && el('h2', { text: 'First story' }))
@@ -262,25 +275,34 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     input.value = draft
     const form = el('form', { class: 'own', onsubmit: event => {
       event.preventDefault()
-      if (input.value.trim()) newStory(input.value, play.modelId, status)
+      if (input.value.trim()) newStory(input.value, play.modelId, ownStatus, event.submitter)
     } }, input, el('button', { type: 'submit', text: 'Start' }))
 
     const models = actions(...manifest.models.map(model => el('button', {
       type: 'button', 'data-key': model.key, 'aria-pressed': String(model.model_id === play.modelId),
       text: `${model.label} · ${megabytes(model.bytes)}`,
-      onclick: () => { if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, status) },
+      onclick: event => {
+        if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, modelStatus, event.currentTarget)
+        else if (writing) { // back to the model in use: drop the one on its way
+          requests++
+          writing = false
+          cancel()
+          modelStatus.replaceChildren()
+        }
+      },
     })))
     models.classList.add('models')
 
     show('play', 'Make your own', [
       el('p', { class: 'muted', text: 'Tap a word and pick another. The story grows again from there.' }),
       timelines,
-      status,
       actions(button('Dare a friend', () => dareScreen(play.fork ?? play.story), 'primary')),
       el('label', { for: 'own-text', text: 'Start your own story' }),
       form,
+      ownStatus,
       el('h2', { text: 'Model' }),
       models,
+      modelStatus,
     ], { focus })
   }
 
@@ -325,7 +347,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       return
     }
     if (mine !== choosing || !box.isConnected) return
-    const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box) },
+    const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box, close) },
       el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) })))
     const intro = options.length ? `Instead of '${name}':` : 'No other word fits here. Try another one.'
     box.replaceChildren(el('p', { text: intro }), actions(...options, button('Close', close)))
@@ -333,50 +355,69 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     box.querySelector('button').focus()
   }
 
-  async function fork(source, position, choice, box) {
+  async function fork(source, position, choice, box, close) {
     const forks = [...source.receipt.forks.filter(([at]) => at < position), [position, choice.token]]
     const { text, seed, temp_centi, n_gen } = play, mine = turn
-    box.replaceChildren(el('p', { text: 'Growing your version…' }), actions(button('Cancel', cancel)))
+    const stop = button('Cancel', cancel)
+    box.replaceChildren(el('p', { text: 'Growing your version…' }), actions(stop))
+    stop.focus()
     try {
       const next = await queue(async () => {
         await use(source.receipt.model_id)
         return engine.story({ text, seed, temp_centi, n_gen, forks })
       })
-      if (mine !== turn) return
+      if (mine !== turn || !box.isConnected) return
       play.fork = next
       playScreen({ focus: false })
       root.getElementById('fork-title').focus()
       announce(`Your version is ready. It now says: ${textOf(next.words)}`)
     } catch (error) {
-      if (mine !== turn) return
-      box.replaceChildren(el('p', { text: problem(error) }), actions(button('Close', () => box.remove())))
+      if (mine !== turn || !box.isConnected) return
       announce(problem(error))
+      if (error?.code === 'cancelled') return close()
+      const done = button('Close', close)
+      box.replaceChildren(el('p', { text: problem(error) }), actions(done))
+      done.focus()
     }
   }
 
+  let requests = 0, writing = false
   /** A new story from typed text, on this model or another. A bigger model is downloaded only from here: a click. */
-  async function newStory(text, modelId, status) {
-    const model = modelFor(modelId), mine = turn
+  async function newStory(text, modelId, status, origin) {
+    if (writing) cancel() // only the latest request may win
+    writing = true
+    const request = ++requests, mine = turn
+    const latest = () => request === requests && mine === turn
+    const model = modelFor(modelId)
     const seed = rng.getRandomValues(new Uint32Array(1))[0]
-    const note = el('span', { text: loaded?.model_id === modelId ? 'Writing your story…' : `Getting the ${megabytes(model.bytes)} model…` })
+    const getting = `Getting the ${megabytes(model.bytes)} model…`
+    const note = el('span', { text: loaded?.model_id === modelId ? 'Writing your story…' : getting })
+    for (const line of main.querySelectorAll('#own-status, #model-status')) line.replaceChildren()
     status.replaceChildren(note, ' ', button('Cancel', cancel))
+    status.scrollIntoView({ block: 'nearest' })
     announce(note.textContent)
-    onProgress = ({ loaded: done, total }) => { note.textContent = `Getting the model: ${megabytes(done)} of ${megabytes(total)}` }
+    onProgress = ({ loaded: done, total }) => { note.textContent = done < total ? `Getting the model: ${megabytes(done)} of ${megabytes(total)}` : 'Writing your story…' }
     try {
       const next = await queue(async () => {
         await use(modelId)
         return engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })
       })
-      if (mine !== turn) return
+      if (!latest()) return
       play = { story: next, text, seed, temp_centi: 80, n_gen: model.story_tokens, modelId, fork: null }
       playScreen()
       announce(`New story: ${textOf(next.words)}`)
     } catch (error) {
-      if (mine !== turn) return
+      if (!latest()) return
+      const held = status.contains(root.activeElement) || root.activeElement === root.body
       status.textContent = problem(error)
+      status.scrollIntoView({ block: 'nearest' })
       announce(problem(error))
+      if (held) origin?.focus()
     } finally {
-      onProgress = null
+      if (request === requests) {
+        writing = false
+        onProgress = null
+      }
     }
   }
 
@@ -384,12 +425,15 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   function dareScreen(source) {
     const title = 'Send this to a friend. Can they tell?'
     if (!source) {
-      const current = show('dare', title, [el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING })])
+      const current = show('dare', title, [
+        el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
+        demo && actions(button('Back to the start', () => guessScreen())),
+      ])
       if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') dareScreen(live.story) })
       return
     }
     const status = el('p', { id: 'dare-status' })
-    const choice = hide => button(hide ? 'Hide one lie' : 'Send it honest', () => makeLink(source, hide, status))
+    const choice = hide => button(hide ? 'Hide one lie' : 'Send it honest', event => makeLink(source, hide, status, event.currentTarget))
     const honest = choice(false), lie = choice(true)
     show('dare', title, [
       panel(null, story(source.words)),
@@ -400,11 +444,13 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   }
 
   /** Both choices show the same progress, the same preview and the same kind of link. */
-  async function makeLink(source, hide, status) {
+  async function makeLink(source, hide, status, origin) {
     const mine = turn
     const choices = main.querySelectorAll('.pair button')
     for (const b of choices) b.disabled = true
-    status.replaceChildren(el('span', { text: 'Making your link…' }), ' ', button('Cancel', cancel))
+    const stop = button('Cancel', cancel)
+    status.replaceChildren(el('span', { text: 'Making your link…' }), ' ', stop)
+    stop.focus()
     announce('Making your link…')
     try {
       const { fragment } = await queue(async () => {
@@ -417,6 +463,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       for (const b of choices) b.disabled = false
       status.textContent = problem(error)
       announce(problem(error))
+      origin.focus()
     }
   }
 
@@ -449,14 +496,19 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     try {
       await startEngine()
     } catch (error) {
-      if (current()) verdictScreen({ verdict: notAVerdict('inconclusive', 'engine_error') })
+      if (current()) verdictScreen({ verdict: notAVerdict('inconclusive', 'engine_error') }, undefined, () => openLink(hash))
       return
     }
-    if (!current()) return
-    const model = link && modelFor(link.model_id)
-    if (model && model.model_id !== 1 && !(await engine.isCached(model.key))) return askDownload(hash, link, model)
-    if (link?.kind === 'fork') return askCheck(hash, link)
-    return runCheck(hash, link)
+    if (current()) await offer(hash, link, link?.kind === 'fork' ? askCheck : runCheck)
+  }
+
+  /** The only way on to a check: a model that is not here yet always goes through the button that states its size. */
+  async function offer(hash, link, next) {
+    const mine = turn, model = link && modelFor(link.model_id)
+    const missing = !!model && model.model_id !== 1 && !(await engine.isCached(model.key))
+    if (mine !== turn) return
+    if (missing) askDownload(hash, link, model)
+    else next(hash, link)
   }
 
   function askCheck(hash, link) {
@@ -479,11 +531,15 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const bar = el('progress', { max: total, value: total ? 0 : null, 'aria-label': 'Progress' }), note = el('p', { class: 'muted' })
     const current = show('checking', total ? `Re-running ${total} words in your tab…` : 'Reading the link…', [bar, note, actions(button('Cancel', () => {
       cancel()
-      askCheck(hash, link)
+      offer(hash, link, askCheck)
     }))])
+    const retry = () => offer(hash, link, runCheck)
     let done = 0
-    onToken = () => { if (total) bar.value = Math.min(++done, total) }
-    onProgress = ({ loaded: got, total: size }) => { note.textContent = `Getting the model: ${megabytes(got)} of ${megabytes(size)}` }
+    onToken = () => {
+      note.textContent = ''
+      if (total) bar.value = Math.min(++done, total)
+    }
+    onProgress = ({ loaded: got, total: size }) => { note.textContent = got < size ? `Getting the model: ${megabytes(got)} of ${megabytes(size)}` : '' }
     try {
       const result = await queue(async () => {
         const model = link && modelFor(link.model_id)
@@ -499,12 +555,14 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       })
       if (!current()) return
       const judged = result.verdict.code === 'verified' || result.verdict.code === 'tamper_detected'
+      const { code, reason } = result.verdict
       if (judged && result.claimed) guessTheLink(result)
-      else verdictScreen(result)
+      else verdictScreen(result, undefined, code === 'inconclusive' || reason === 'file_hash' ? retry : undefined)
     } catch (error) {
       if (!current() || error?.code === 'cancelled') return
-      const failed = error?.code === 'model_hash' ? notAVerdict('unsupported_model', 'file_hash') : notAVerdict('inconclusive', 'engine_error')
-      verdictScreen({ verdict: failed })
+      const failed = error?.code === 'model_hash' ? notAVerdict('unsupported_model', 'file_hash')
+        : notAVerdict('inconclusive', error?.code === 'model_fetch' ? 'model_fetch' : 'engine_error')
+      verdictScreen({ verdict: failed }, undefined, retry)
     } finally {
       onToken = onProgress = null
     }
@@ -518,7 +576,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     ])
   }
 
-  function verdictScreen({ verdict, claimed, honest, link }, guess) {
+  function verdictScreen({ verdict, claimed, honest, link }, guess, retry) {
     const accused = verdict.code === 'tamper_detected', verified = verdict.code === 'verified'
     const words = claimed?.words ?? (verified ? honest?.words : undefined)
     const sameWords = !!claimed && !!honest && textOf(claimed.words) === textOf(honest.words)
@@ -538,7 +596,11 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       el('div', { id: 'result' }, ...lines.map(text => el('p', { text }))),
       shown,
       el('details', { class: 'proves' }, el('summary', { text: 'What this proves' }), el('p', { text: PROVES })),
-      actions(button('Dare someone back', () => dareScreen(honest ?? play?.story ?? live.story), 'primary')),
+      actions(
+        retry && button('Try again', retry, 'primary'),
+        // Not offered when there is nothing to send and no way to make it.
+        (honest || play || live.status !== 'off') && button('Dare someone back', () => dareScreen(honest ?? play?.story ?? live.story), retry ? '' : 'primary'),
+      ),
     ], { tone: accused ? 'lie' : verified ? 'ok' : '', icon: accused ? '✕' : verified ? '✓' : '?' })
     announce([title, ...lines].join(' '))
   }

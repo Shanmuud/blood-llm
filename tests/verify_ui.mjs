@@ -494,6 +494,152 @@ scenarios['text from the visitor or from a link never becomes markup'] = async (
   })
 }
 
+// ---- cancel, retry, focus: the paths a visitor takes when something is slow or fails ------------------------
+const set = (page, changes) => page.evaluate(c => Object.assign(globalThis.__fake, c), changes)
+const active = page => page.evaluate(() => document.activeElement.matches('button') ? document.activeElement.textContent : document.activeElement.tagName)
+const inView = async locator => {
+  const box = await locator.boundingBox()
+  return !!box && box.y >= 0 && box.y + box.height <= 667.5
+}
+async function toPlay(page) {
+  await page.locator('#label', { hasText: LIVE }).waitFor()
+  await playRound(page)
+  await page.locator('.models button').first().waitFor()
+}
+
+scenarios['cancelling a big download goes back to the button that states the size'] = async () => {
+  await on({ hash: link({ model_id: 3 }), fake: { loadDelay: 3000 } }, async page => {
+    await button(page, 'Download 92 MB').click()
+    await button(page, 'Cancel').click()
+    await button(page, 'Download 92 MB').waitFor()
+    assert.equal(await button(page, 'Check it').count(), 0)
+    assert.equal((await calls(page, 'load')).length, 1)
+  })
+}
+
+scenarios['the latest model choice wins, and its progress is on screen'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await set(page, { loadDelay: 400 })
+    const model = i => page.locator('.models button').nth(i)
+    await model(1).click()
+    const status = page.locator('#model-status')
+    await status.getByRole('button', { name: 'Cancel' }).waitFor()
+    assert.ok(await inView(status), 'progress next to the button that started it')
+    await model(2).click()
+    await page.locator('.models button[aria-pressed="true"]', { hasText: '135M' }).waitFor()
+    await page.waitForTimeout(900)
+    assert.match(await page.locator('.models button[aria-pressed="true"]').textContent(), /135M/)
+    // Going back to the model in use also cancels the one on its way.
+    await model(1).click()
+    await model(2).click()
+    await page.waitForTimeout(900)
+    assert.match(await page.locator('.models button[aria-pressed="true"]').textContent(), /135M/)
+    assert.equal(await status.textContent(), '')
+    // Cancel puts focus back on the button that was pressed.
+    await model(0).click()
+    await status.getByRole('button', { name: 'Cancel' }).click()
+    await status.getByText('Cancelled.').waitFor()
+    assert.match(await active(page), /260K/)
+  })
+}
+
+scenarios['focus is never dropped while a fork or a link is made or cancelled'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const park = page.locator('.story button.word', { hasText: 'park' })
+    await park.click()
+    await set(page, { storyDelay: 5000 })
+    await page.locator('button.choice').first().click()
+    assert.equal(await active(page), 'Cancel')
+    await page.keyboard.press('Enter')
+    await page.locator('#choices').waitFor({ state: 'detached' })
+    assert.ok(await park.evaluate(e => e === document.activeElement), 'back on the word')
+    assert.equal(await park.getAttribute('aria-expanded'), 'false')
+
+    await set(page, { storyDelay: 0, errors: { story: 'engine_error' } })
+    await park.click()
+    await page.locator('button.choice').first().click()
+    await button(page, 'Close').waitFor()
+    assert.equal(await active(page), 'Close')
+    await page.keyboard.press('Enter')
+    assert.ok(await park.evaluate(e => e === document.activeElement))
+    assert.equal(await park.getAttribute('aria-expanded'), 'false')
+
+    await set(page, { errors: {}, linkDelay: 5000 })
+    await button(page, 'Dare a friend').click()
+    await button(page, 'Send it honest').click()
+    assert.equal(await active(page), 'Cancel')
+    await page.keyboard.press('Enter')
+    await page.getByText('Cancelled.').first().waitFor()
+    assert.equal(await active(page), 'Send it honest')
+  })
+}
+
+scenarios['a failed download says so and can be tried again'] = async () => {
+  await on({ hash: link(), fake: { loadError: 'model_fetch' } }, async page => {
+    await headline(page, "The model didn't download. Try again.")
+    await set(page, { loadError: null })
+    await button(page, 'Try again').click()
+    await headline(page, 'Is this AI honest?')
+  })
+  await on({ hash: link({ model_id: 2 }), fake: { loadError: 'model_fetch' } }, async page => {
+    await button(page, 'Download 19 MB').click()
+    await button(page, 'Try again').click()
+    await button(page, 'Download 19 MB').waitFor()
+    assert.equal((await calls(page, 'load')).length, 1, 'no download without the size')
+  })
+  await on({ hash: link(), fake: { checkError: 'engine_error' } }, async page => {
+    await headline(page, 'Something went wrong here. Try again.')
+    await set(page, { checkError: null })
+    await button(page, 'Try again').click()
+    await headline(page, 'Is this AI honest?')
+  })
+}
+
+scenarios['dare without a story or an engine still has a way out'] = async () => {
+  await on({ hash: link().slice(0, -5), fake: { loadError: 'wasm_failed' } }, async page => {
+    await button(page, 'Dare someone back').click()
+    await page.getByText("This browser can't run the live parts").waitFor()
+    await button(page, 'Back to the start').click()
+    await headline(page, 'Tap the liar')
+  })
+}
+
+scenarios['cancelling a check does not leave the takeover stuck'] = async () => {
+  // The takeover must still be loading when Cancel is pressed, on a slow runner too.
+  await on({ fake: { loadDelay: 2000 } }, async page => {
+    await headline(page, 'Tap the liar')
+    await page.waitForFunction(() => globalThis.__calls.some(c => c[0] === 'load'))
+    await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
+    await button(page, 'Check it').click()
+    await button(page, 'Cancel').click()
+    await button(page, 'Check it').click()
+    await button(page, 'Dare someone back').click()
+    await button(page, 'Back to the story').click()
+    await page.locator('button.word').first().waitFor({ timeout: 20000 })
+  })
+}
+
+scenarios['no stale download note, and the link box shows whole lines'] = async () => {
+  await on({ hash: link({ kind: 'fork' }), fake: { checkTokens: 200, checkDelay: 20 } }, async page => {
+    await button(page, 'Check it').click()
+    await page.waitForFunction(() => document.querySelector('progress')?.value > 2)
+    assert.doesNotMatch(await main(page), /Getting the model/)
+  })
+  await on({}, async page => {
+    await toPlay(page)
+    await button(page, 'Dare a friend').click()
+    await button(page, 'Send it honest').click()
+    const box = await page.locator('#link').evaluate(e => {
+      const s = getComputedStyle(e)
+      return { pad: parseFloat(s.paddingTop) + parseFloat(s.paddingBottom), lines: e.clientHeight / parseFloat(s.lineHeight) }
+    })
+    assert.equal(box.pad, 0, 'padding would show part of the next line')
+    assert.ok(Math.abs(box.lines - Math.round(box.lines)) < 0.06, `${box.lines} lines`)
+  })
+}
+
 // PLAN.md 5.2, one entry per row and reason: verdict, then the headline it must show.
 const probes = DEMO.verdict.probes
 const V = (code, reason, extra = {}) => ({ code, reason, step: null, layer: null, cause: null, comparisons: 0, probes: [], ...extra })

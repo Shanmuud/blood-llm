@@ -72,6 +72,7 @@ export class EngineClient {
   async link(story, { short = false } = {}) {
     calls.push(['link', { short }])
     this.#fail('link')
+    if (cfg.linkDelay) await this.#wait(cfg.linkDelay)
     return short ? { fragment: encodeFork(story.receipt), detail: 0 } : encodeTrace(story.receipt)
   }
 

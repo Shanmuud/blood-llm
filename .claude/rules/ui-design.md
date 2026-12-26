@@ -31,7 +31,9 @@ No other colours. Dim with `--muted`, never with `opacity`.
 
 - One column, 720 px at most. Above 720 px the two story cards (and the two story versions) sit side by side.
 - The first screen at 375 × 667 shows the question and both cards, and nothing else to press. Credits and the receipts drawer are below the fold.
-- One spacing scale (`--s1` to `--s4`), one radius.
+- One spacing scale (`--s1` to `--s4`), one radius (`--radius`).
+- A job's progress, Cancel and errors appear beside the control that started it, on screen.
+- Cancel and failure keep keyboard focus, and a failure offers a way on (try again, or back).
 
 ## Screenshot Capture
 
@@ -63,5 +65,6 @@ Seven states, one screen each: `guess` → `reveal` → `play` → `dare`, and f
 
 ## Exceptions / Intentional Violations
 
+- The 1 px side padding on story words, and underline and border widths, are typographic, not spacing.
 - **Words inside a story are buttons with 32 px line boxes, not 48 px targets.** PLAN.md 7.3 asks for this: running text at 48 px per word would not read as a story. Line boxes never overlap.
 - The guess screen's question says "tampered" and "liar" before any verdict. So do the reveal, the two landing buttons and "Hide one lie". The accusation rule applies to verdicts.
