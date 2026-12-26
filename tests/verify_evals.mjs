@@ -330,6 +330,11 @@ if (!FAST) {
     // Each caveat starts one --s3 inside its box (plus the 1px border): no browser list indent, no marker on the edge.
     const caveatIndent = await drawer(page).getByText(/valid answers are wrong/).evaluate(e => e.getBoundingClientRect().left - e.closest('.panel').getBoundingClientRect().left)
     assert.equal(Math.round(caveatIndent), 17)
+    const caveatInsets = await drawer(page).locator('.panel', { hasText: 'valid answers are wrong' }).evaluate(box => {
+      const outer = box.getBoundingClientRect()
+      return [box.firstElementChild.getBoundingClientRect().top - outer.top, outer.bottom - box.lastElementChild.getBoundingClientRect().bottom].map(Math.round)
+    })
+    assert.deepEqual(caveatInsets, [17, 17])
     assert.equal(await drawer(page).locator('li').count(), 0)
     assert.equal(Math.round(fs.statSync(WASM).size / 1e5) / 10, 1.4, 'the stated grammar size')
     const blimpRows = await rowsOf(page, 'blimp'), argRows = await rowsOf(page, 'args')

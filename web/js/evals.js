@@ -271,7 +271,8 @@ function render(container, data) {
       `Every answer the grammar module finishes is valid JSON, guaranteed by construction, so that is not the result. ${args.grammar_valid} of ${args.items} finished; ${cut} hit the ${MAX_NEW}-token limit before the JSON closed.`,
       'This is not an official score. The items are a seeded sample and the argument scorer is our own.',
       'At choosing a tool name, this small model loses to a bag-of-words rule (75.0% against 90.5%).',
-    ].map(text => el('p', { text }))),
+    // A <p> at either end would add its margin to the panel's padding.
+    ].map((text, i, all) => el(i === 0 || i === all.length - 1 ? 'div' : 'p', { text }))),
     el('div', { class: 'actions' }, [loadButton]),
     status,
     progress,
