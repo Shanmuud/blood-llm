@@ -45,11 +45,16 @@ async function open({ fake = {}, hash = '', width = 375, height = 667, scheme = 
   }, { fake, side, real })
   if (!real) {
     await context.route('**/js/worker-engine.js', r => r.fulfill({ contentType: 'text/javascript', body: FAKE }))
-    await context.route('**/data/recorded-demo.json', r => r.fulfill(round?.down ? { status: 503 } : { contentType: 'application/json', body: JSON.stringify(demo) }))
+    // round.hold keeps the recorded round from arriving until it settles; round.down then fails it.
+    await context.route('**/data/recorded-demo.json', async r => {
+      await round?.hold
+      await r.fulfill(round?.down ? { status: 503 } : { contentType: 'application/json', body: JSON.stringify(demo) })
+    })
     if (evals) await context.route('**/js/evals.js', r => r.fulfill({ contentType: 'text/javascript', body: evals }))
   }
   if (serif) await context.route('**/styles.css', r => r.fulfill({ contentType: 'text/css', body: read('web/styles.css').replace(/--serif: [^;]+;/, `--serif: ${serif};`) }))
-  await page.goto(server.url + hash)
+  // A held round is preloaded by the page, so the load event would wait for it too.
+  await page.goto(server.url + hash, round?.hold ? { waitUntil: 'domcontentloaded' } : {})
   return { page, context, errors, close: async () => {
     const csp = page.isClosed() ? [] : await page.evaluate(() => globalThis.__csp)
     await context.close()
@@ -1041,6 +1046,40 @@ scenarios['a visitor on "Back to the start" keeps it when a later screen arrives
     assert.equal(await active(page), 'Back to the start')
     await page.keyboard.press('Enter') // and it still does what it says
     await headline(page, 'Tap the liar')
+  })
+}
+
+scenarios['a recorded round that arrives late leaves a link opened meanwhile alone'] = async () => {
+  const held = down => {
+    let arrive
+    const round = { down, hold: new Promise(ok => { arrive = ok }) }
+    return { round, arrive: async page => {
+      const landed = page.waitForResponse('**/data/recorded-demo.json')
+      arrive()
+      await landed
+    } }
+  }
+  // It arrives while a friend's story is being checked. (The fake needs the round itself to finish the check.)
+  const good = held(false)
+  await on({ round: good.round }, async page => {
+    await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
+    await button(page, 'Check it').click()
+    await headline(page, 'Re-running')
+    await good.arrive(page)
+    await headline(page, HONEST)
+    assert.equal((await calls(page, 'cancel')).length, 0, 'the check was not cancelled')
+    await button(page, 'Dare someone back').click() // and the live parts still start from here
+    await button(page, 'Send it honest').waitFor()
+  })
+  // It fails while a link's answer is on screen.
+  const bad = held(true)
+  await on({ round: bad.round, allow: ['data/recorded-demo.json'] }, async page => {
+    await page.evaluate(() => { location.hash = '#r=zzzz' })
+    await headline(page, 'This link is damaged')
+    await bad.arrive(page)
+    await page.waitForTimeout(100)
+    await headline(page, 'This link is damaged')
+    assert.doesNotMatch(await main(page), /recorded round didn't load/)
   })
 }
 

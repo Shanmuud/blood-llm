@@ -766,14 +766,19 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const isLink = hash => /^#[fr]=/.test(hash)
   view.addEventListener('hashchange', () => { if (isLink(view.location.hash)) openLink(view.location.hash) })
 
-  const openRound = () => getDemo().then(() => {
-    guessScreen()
-    // After the first paint, so the cards can be tapped before any engine work starts.
-    view.requestAnimationFrame(() => view.setTimeout(takeover))
-  }, () => {
-    show('guess', QUESTION, [el('p', { text: NO_ROUND }), actions(button('Try again', openRound, 'primary'))])
-    announce(NO_ROUND)
-  })
+  const openRound = () => {
+    const mine = turn // a link opened while the round was on its way keeps the screen
+    return getDemo().then(() => {
+      if (mine !== turn) return
+      guessScreen()
+      // After the first paint, so the cards can be tapped before any engine work starts.
+      view.requestAnimationFrame(() => view.setTimeout(takeover))
+    }, () => {
+      if (mine !== turn) return
+      show('guess', QUESTION, [el('p', { text: NO_ROUND }), actions(button('Try again', openRound, 'primary'))])
+      announce(NO_ROUND)
+    })
+  }
   app.ready = isLink(view.location.hash) ? openLink(view.location.hash) : openRound()
 
   // Ticket 4's drawer (PLAN.md 5.5): shown only when its module is there.
