@@ -537,6 +537,7 @@ scenarios['the latest model choice wins, and its progress is on screen'] = async
     // Going back to the model in use also cancels the one on its way.
     await model(1).click()
     await model(2).click()
+    assert.match(await active(page), /135M/, 'focus stays on the button just pressed')
     await page.waitForTimeout(900)
     assert.match(await page.locator('.models button[aria-pressed="true"]').textContent(), /135M/)
     assert.equal(await status.textContent(), '')
@@ -977,6 +978,49 @@ scenarios['a late result never pulls the visitor out of what they went on to do'
     await release(page)
     await page.locator('#choices').getByRole('button', { name: /Download/ }).waitFor()
     assert.equal(await focused(page), 'own-text')
+  })
+}
+
+scenarios['pressing a size button keeps focus on the job it starts'] = async () => {
+  const offers = {
+    '#choices': async page => page.locator('.story button.word').first().click(),
+    '#own-status': async page => {
+      await page.locator('#own-text').fill('Tom had a dog')
+      await button(page, 'Start').click()
+    },
+    '#dare-status': async page => {
+      await button(page, 'Dare a friend').click()
+      await button(page, 'Send it honest').click()
+    },
+  }
+  for (const [line, ask] of Object.entries(offers)) {
+    await on({}, async page => {
+      await backToA15MStory(page)
+      await ask(page)
+      const get = page.locator(line).getByRole('button', { name: 'Download 19 MB' })
+      await get.waitFor()
+      await set(page, { hold: 'load' })
+      await get.press('Enter')
+      await page.locator(line).getByRole('button', { name: 'Cancel' }).waitFor()
+      assert.equal(await active(page), 'Cancel', line)
+      await release(page)
+      await page.locator(line).getByRole('button', { name: 'Cancel' }).waitFor({ state: 'detached' })
+      assert.notEqual(await active(page), 'BODY', line)
+    })
+  }
+}
+
+scenarios['a link that becomes ready leaves a visitor on the way back they moved to'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await button(page, 'Dare a friend').click()
+    await set(page, { hold: 'link' })
+    await button(page, 'Send it honest').click()
+    await button(page, 'Back to the story').focus()
+    await release(page)
+    await headline(page, 'Your link is ready')
+    assert.equal(await active(page), 'Back to the story')
+    assert.equal(await announced(page), 'Your link is ready')
   })
 }
 

@@ -369,6 +369,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       onclick: event => {
         if (model.model_id !== play.modelId) newStory(draft.trim() ? draft : 'Once upon a time', model.model_id, modelStatus, event.currentTarget, true)
         else if (writing) { // back to the model in use: drop the one on its way
+          if (root.activeElement === root.body) event.currentTarget.focus() // WebKit
           requests++
           writing = false
           onProgress = null
@@ -507,6 +508,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   let requests = 0, writing = false
   /** A new story from typed text, on this model or another. sized: the control pressed already stated the model's size. */
   async function newStory(text, modelId, status, origin, sized = false) {
+    const pressed = status.contains(root.activeElement) // the size button, about to be replaced
     if (owned.size) cancel() // only the latest request may win: a story or a fork still on its way is dropped
     closeChoices(origin)
     // WebKit drops focus to the body when a button is pressed: put it on the control that was used.
@@ -525,7 +527,9 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       }
       if (!latest()) return
       progress = progressNote(modelId, 'Writing your story…')
-      status.replaceChildren(progress.note, ' ', button('Cancel', cancel))
+      const stop = button('Cancel', cancel)
+      status.replaceChildren(progress.note, ' ', stop)
+      if (pressed) stop.focus()
       status.scrollIntoView({ block: 'nearest' })
       announce(progress.note.textContent)
       const next = await task(() => withModel(modelId, () => engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })))
@@ -587,12 +591,11 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
     if (mine !== turn) return
     const stop = button('Cancel', cancel), progress = progressNote(id, 'Making your link…')
-    status.replaceChildren(progress.note, ' ', stop)
-    stop.focus()
+    settle(status, [progress.note, ' ', stop], stop, origin)
     announce(progress.note.textContent)
     try {
       const { fragment } = await task(() => withModel(id, async () => engine.link(hide ? (await engine.lie(source)).story : source)))
-      if (mine === turn) linkScreen(source, fragment)
+      if (mine === turn) redraw(() => linkScreen(source, fragment, { focus: false }), headline, status, origin)
     } catch (error) {
       if (mine !== turn) return
       for (const b of choices) b.disabled = false
@@ -605,7 +608,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
   }
 
-  function linkScreen(source, fragment) {
+  function linkScreen(source, fragment, { focus }) {
     const url = new URL(fragment, view.location.href).href, status = el('p', { id: 'dare-status' })
     const box = el('textarea', { id: 'link', readonly: true, rows: 3 })
     box.value = url
@@ -619,7 +622,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       actions(button('Copy link', copy, 'primary'), view.navigator.share && button('Share…', share)),
       status,
       demo && actions(button('Back to the story', () => playScreen())),
-    ])
+    ], { focus })
     announce('Your link is ready')
   }
 
