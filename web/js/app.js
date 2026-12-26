@@ -5,11 +5,11 @@ import { decodeFragment } from './receipt.js'
 const LIVE = 'Re-run live in your tab ✓'
 const RECORDED = 'Recorded round'
 const QUESTION = 'One of these AIs was tampered with. Tap the liar.'
-const OFF = 'This browser can’t run the live parts, so this round stays recorded.'
+const OFF = "This browser can't run the live parts, so this round stays recorded."
 const STARTING = 'Starting the model…'
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
 const NEUTRAL = 'Something went wrong here. Try again.'
-const NO_JUDGE = 'We can’t judge this link.'
+const NO_JUDGE = "We can't judge this link."
 const DAMAGED = 'This link is damaged. Ask for it again.'
 const PROVES = 'Your tab ran the same model with the same words and compared every number. A match means this exact story came from this exact model. It does not mean the story is true, and it does not say who sent it.'
 const ENGINE_ERRORS = {
@@ -17,8 +17,8 @@ const ENGINE_ERRORS = {
   no_effect: 'This story is hard to fake. Try another one.',
   too_long: 'That is too long for this model. Try fewer words.',
   busy: 'One thing at a time. Wait a moment and try again.',
-  model_fetch: 'The model didn’t download. Try again.',
-  model_hash: 'The model didn’t download correctly. Try again.',
+  model_fetch: "The model didn't download. Try again.",
+  model_hash: "The model didn't download correctly. Try again.",
   cancelled: 'Cancelled.',
 }
 
@@ -39,23 +39,23 @@ function headlineFor({ code, reason, cause, step }, { words, sameWords }) {
   if (code === 'tamper_detected') {
     if (cause === 'forced_word' || reason === 'forced_word') {
       const word = wordAt(words, step)
-      return word ? `Caught. The AI didn’t choose this word: “${word}”.` : 'Caught. The numbers don’t match.'
+      return word ? `Caught. The AI didn't choose this word: "${word}".` : "Caught. The numbers don't match."
     }
-    return sameWords ? 'Same words. Different AI.' : 'Caught. The numbers don’t match.'
+    return sameWords ? 'Same words. Different AI.' : "Caught. The numbers don't match."
   }
-  if (code === 'malformed_receipt') return reason === 'trace_contradiction' ? 'This link contradicts itself. We can’t judge it.' : DAMAGED
+  if (code === 'malformed_receipt') return reason === 'trace_contradiction' ? "This link contradicts itself. We can't judge it." : DAMAGED
   if (code === 'incompatible_engine_version') {
     const why = {
       receipt_version: 'This link needs a newer page. Reload and try again.',
-      abi: 'Made with a different engine version. We can’t judge it.',
-      scoring_mode: 'Made with a different engine version. We can’t judge it.',
-      selftest: 'This browser does the maths differently, so it can’t judge.',
-      unknown_engine: 'Made with an engine we don’t know. We can’t judge it.',
+      abi: "Made with a different engine version. We can't judge it.",
+      scoring_mode: "Made with a different engine version. We can't judge it.",
+      selftest: "This browser does the maths differently, so it can't judge.",
+      unknown_engine: "Made with an engine we don't know. We can't judge it.",
     }
     return why[reason] ?? NO_JUDGE
   }
   if (code === 'unsupported_model') {
-    return { unknown_id: 'This link uses a model this page doesn’t have.', file_hash: 'The model didn’t download correctly. Try again.' }[reason] ?? NO_JUDGE
+    return { unknown_id: "This link uses a model this page doesn't have.", file_hash: "The model didn't download correctly. Try again." }[reason] ?? NO_JUDGE
   }
   return NEUTRAL
 }
@@ -63,8 +63,8 @@ function headlineFor({ code, reason, cause, step }, { words, sameWords }) {
 /** Where it broke. A null layer names only the word; a null step names nothing. */
 function whereLine({ step, layer }, words, layers) {
   const word = wordAt(words, step)
-  if (!word) return 'The numbers don’t match.'
-  return `First word affected: ‘${word}’` + (layer === null || layer === undefined ? '.' : `, layer ${layer + 1} of ${layers}.`)
+  if (!word) return "The numbers don't match."
+  return `First word affected: '${word}'` + (layer === null || layer === undefined ? '.' : `, layer ${layer + 1} of ${layers}.`)
 }
 
 export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json', rng = globalThis.crypto } = {}) {
@@ -195,7 +195,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const verdict = demo.verdict, accused = verdict.code === 'tamper_detected'
     const words = story(demo.words), result = el('div', { id: 'result' })
     const title = headlineFor(verdict, { words: demo.words, sameWords: true })
-    const current = show('reveal', title, [panel('The tampered AI’s story', words), result], { tone: accused ? 'lie' : '' })
+    const current = show('reveal', title, [panel("The tampered AI's story", words), result], { tone: accused ? 'lie' : '' })
     const spans = [...words.querySelectorAll('[data-start]')].map(node => ({ node, ...demo.words.find(w => w.start === Number(node.dataset.start)) }))
     const width = demo.layers + 1 // links per step in the recorded trace
 
@@ -310,7 +310,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     root.getElementById('choices')?.remove()
     for (const other of main.querySelectorAll('.word[aria-expanded="true"]')) other.setAttribute('aria-expanded', 'false')
     origin.setAttribute('aria-expanded', 'true')
-    const box = el('div', { id: 'choices', class: 'choices panel', role: 'group', 'aria-label': `Other words for ${name}` }, el('p', { text: `Finding other words for ‘${name}’…` }))
+    const box = el('div', { id: 'choices', class: 'choices panel', role: 'group', 'aria-label': `Other words for ${name}` }, el('p', { text: `Finding other words for '${name}'…` }))
     section.append(box)
     let choices
     try {
@@ -327,7 +327,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (mine !== choosing || !box.isConnected) return
     const options = choices.slice(0, 7).map(choice => el('button', { type: 'button', class: 'choice', onclick: () => fork(source, position, choice, box) },
       el('span', { class: 'choice-word', text: choice.word.trim() }), ' ', el('span', { class: 'choice-p', text: percent(choice.p) })))
-    const intro = options.length ? `Instead of ‘${name}’:` : 'No other word fits here. Try another one.'
+    const intro = options.length ? `Instead of '${name}':` : 'No other word fits here. Try another one.'
     box.replaceChildren(el('p', { text: intro }), actions(...options, button('Close', close)))
     announce(intro)
     box.querySelector('button').focus()
@@ -552,7 +552,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     // After the first paint, so the cards can be tapped before any engine work starts.
     view.requestAnimationFrame(() => view.setTimeout(takeover))
   }, () => {
-    show('guess', QUESTION, [el('p', { text: 'The recorded round didn’t load. Reload to try again.' })])
+    show('guess', QUESTION, [el('p', { text: "The recorded round didn't load. Reload to try again." })])
   })
 
   // Ticket 4's drawer (PLAN.md 5.5): shown only when its module is there.
