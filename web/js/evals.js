@@ -9,8 +9,9 @@ const GRAMMAR_MB = '1.4 MB' // web/wasm/blood_grammar.wasm; tests/verify_evals.m
 const LOAD_ERRORS = {
   model_fetch: "The model or the grammar module didn't download. Check your connection and try again.",
   model_hash: "The model didn't download correctly. Try again.",
-  open_failed: "This tab couldn't open the model or the grammar module. It may be short of memory.",
+  open_failed: "This tab couldn't open the model. It may be short of memory.",
   wasm_failed: "This browser couldn't start the engine.",
+  module_hash: 'The grammar module is not the one these rows were made with. Reload the page and try again.',
   other: 'Something went wrong in this tab. Try again.',
 }
 
@@ -71,8 +72,8 @@ function engineWorker() {
   }
 }
 
-async function getJson(url) {
-  const response = await fetch(url)
+async function getJson(url, signal) {
+  const response = await fetch(url, { signal })
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   return response.json()
 }
@@ -111,7 +112,9 @@ function render(container, data) {
     busy = button
     for (const other of rowButtons) other.disabled = !loaded || (busy !== null && other !== busy)
   }
-  drawer?.addEventListener('toggle', () => { if (!drawer.open && busy) engine.cancel() })
+  let loading = null // the running load's AbortController: Cancel must also reach what the page itself is fetching
+  const cancelJob = () => { loading?.abort(); engine.cancel() }
+  drawer?.addEventListener('toggle', () => { if (!drawer.open && busy) cancelJob() })
 
   // ---- loading the model ----
   const size = bytes => `${Math.round(bytes / 1e6)} MB`
@@ -119,15 +122,19 @@ function render(container, data) {
   const status = el('p', { class: 'muted', tabindex: '-1', text: 'Re-run stays off until you load the model. If this browser already has it, it is not downloaded again.' })
   const progress = el('progress', { max: '1', value: '0', 'aria-label': 'Model download' })
   progress.hidden = true
-  const loadButton = el('button', { type: 'button', class: 'primary', text: loadLabel, onclick: () => (busy === loadButton ? engine.cancel() : startLoad()) })
+  const loadButton = el('button', { type: 'button', class: 'primary', text: loadLabel, onclick: () => (busy === loadButton ? cancelJob() : startLoad()) })
 
   async function startLoad() {
     setBusy(loadButton)
     loadButton.textContent = 'Cancel'
     status.textContent = 'Loading the engine and the grammar module…'
+    loading = new AbortController()
+    const { signal } = loading
+    const stopIfCancelled = () => { if (signal.aborted) throw { code: 'cancelled' } }
     try {
       const manifestUrl = new URL('../wasm/manifest.json', HERE)
-      const manifest = await getJson(manifestUrl).catch(() => { throw { code: 'model_fetch' } })
+      const manifest = await getJson(manifestUrl, signal).catch(() => { stopIfCancelled(); throw { code: 'model_fetch' } })
+      stopIfCancelled()
       const model = manifest.models.find(m => m.model_id === data.model_id)
       if (!model || model.sha256 !== data.gguf_sha256 || manifest.abi !== data.abi) throw { code: 'other' }
       const build = simd => new URL(manifest.builds.find(b => b.simd === simd && b.abi === data.abi).file, manifestUrl).href
@@ -141,6 +148,7 @@ function render(container, data) {
         progress.value = got / total
         status.textContent = `Downloading the model: ${size(got)} of ${size(total)}`
       })
+      stopIfCancelled() // pressed while the worker was busy opening the model
       loaded = true
       const waiting = document.activeElement === loadButton
       loadButton.hidden = true

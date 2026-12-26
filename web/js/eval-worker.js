@@ -200,35 +200,45 @@ async function fetchBytes(url, signal, onChunk) {
 function serve(scope) {
   let engine = null, grammar = null, job = null
 
-  /** The engine for these bytes, or null if they are not the model the manifest names. */
+  /** { engine }, or why there is none: the error from opening, or nothing if the bytes are another model. */
   function open(wasm, bytes, model) {
     let candidate
     try { candidate = createEngine({ wasm, gguf: bytes, slots: SLOTS }) }
-    catch (e) { if (e.code === 'wasm_failed') throw e; return null }
-    if (candidate.info.gguf_sha256 === model.sha256 && candidate.info.tokenizer_sha256 === model.tokenizer_sha256) return candidate
+    catch (e) { if (e.code === 'wasm_failed') throw e; return { error: e } }
+    if (candidate.info.gguf_sha256 === model.sha256 && candidate.info.tokenizer_sha256 === model.tokenizer_sha256) return { engine: candidate }
     candidate.dispose()
-    return null
+    return {}
   }
+
+  /** Tells a file this tab cannot open (short of memory) from a damaged one. Without WebCrypto we cannot know. */
+  const isModel = async (bytes, model) => !!crypto.subtle && hex(await crypto.subtle.digest('SHA-256', bytes)) === model.sha256
 
   async function load({ builds, model, module }, signal, post) {
     const wasm = await fetchBytes(builds[WebAssembly.validate(SIMD_PROBE) ? 'simd' : 'scalar'], signal)
     const code = await fetchBytes(module.url, signal)
     // The rows name the grammar module they were made with. Another one could not re-run them.
-    if (crypto.subtle && hex(await crypto.subtle.digest('SHA-256', code)) !== module.sha256) fail('open_failed', 'another grammar module')
+    if (crypto.subtle && hex(await crypto.subtle.digest('SHA-256', code)) !== module.sha256) fail('module_hash')
     engine?.dispose(); engine = grammar = null
 
     let opened = null
     const cached = await store('readonly', s => s.get(model.sha256))
     if (signal.aborted) fail('cancelled')
     if (cached) {
-      opened = open(wasm, new Uint8Array(cached.bytes), model)
-      if (!opened) await store('readwrite', s => s.delete(model.sha256))
+      const bytes = new Uint8Array(cached.bytes), result = open(wasm, bytes, model)
+      opened = result.engine
+      if (!opened) {
+        if (result.error && await isModel(bytes, model)) throw result.error // the right file: keep it
+        await store('readwrite', s => s.delete(model.sha256))
+      }
     }
     if (!opened) {
       const bytes = await fetchBytes(model.url, signal, loaded => post({ loaded, total: model.bytes }))
-      opened = open(wasm, bytes, model)
-      if (!opened) fail('model_hash')
+      const result = open(wasm, bytes, model)
+      opened = result.engine
+      if (!opened && !(result.error && await isModel(bytes, model))) fail('model_hash')
+      // The right file is kept even if this tab could not open it, so that trying again downloads nothing.
       await store('readwrite', s => s.put({ bytes: bytes.buffer, saved: Date.now() }, model.sha256))
+      if (!opened) throw result.error
     }
     if (signal.aborted) { opened.dispose(); fail('cancelled') }
     engine = opened

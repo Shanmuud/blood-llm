@@ -205,6 +205,7 @@ if (!FAST) {
       const act = next.shift()
       if (act === 'hold') return // never answered: the page has to cancel
       if (act === 'fail') { res.writeHead(503, headers); return res.end() }
+      if (act === 'junk') { res.writeHead(200, headers); return res.end(Buffer.alloc(1000, 7)) }
       res.writeHead(200, { ...headers, 'content-length': fs.statSync('models/smollm2-135m-q4_0.gguf').size })
       fs.createReadStream('models/smollm2-135m-q4_0.gguf').pipe(res)
     })
@@ -419,6 +420,112 @@ if (!FAST) {
     assert.doesNotMatch(await row.innerText(), /Press Re-run to try again/)
     assert.ok(await loadButton(page).isVisible())
     assert.ok(await loadButton(page).evaluate(e => e === document.activeElement), 'focus on the way on')
+  })
+
+  // ---- the load path: what can go wrong between the click and the first re-run ----
+
+  const takenOver = page => page.locator('#label', { hasText: 'Re-run live in your tab' }).waitFor({ timeout: 60000 })
+  const script = (file, find, replace) => {
+    const source = fs.readFileSync(file, 'utf8')
+    assert.ok(source.includes(find), `${file} no longer has: ${find}`)
+    return r => r.fulfill({ contentType: 'text/javascript', body: source.replace(find, replace) })
+  }
+
+  scenarios['cancel, or closing the drawer, while the manifest is pending: nothing is loaded'] = () => on({}, async page => {
+    await takenOver(page)
+    await openDrawer(page)
+    let release
+    const held = new Promise(ok => { release = ok })
+    await page.context().route('**/wasm/manifest.json', async r => { await held; await r.fallback().catch(() => {}) })
+    const before = hits, summary = page.locator('#receipts-drawer > summary')
+    for (const leave of [() => drawer(page).getByRole('button', { name: 'Cancel' }).click(), async () => { await summary.click(); await summary.click() }]) {
+      await loadButton(page).click()
+      await leave()
+      await drawer(page).getByText('Cancelled').waitFor({ timeout: 5000 })
+      assert.match(await loadButton(page).innerText(), /Load the checker/)
+    }
+    release()
+    await page.waitForTimeout(1000)
+    assert.equal(hits, before, 'the model was never asked for')
+  })
+
+  scenarios['a good model this tab cannot open stays cached, and the download is not blamed'] = () => on({}, async page => {
+    await takenOver(page)
+    // Out of memory, as bl_new reports it for a file this big.
+    const starved = script('web/js/worker-engine.js', 'const staging = x.bl_new(gguf.length)', 'const staging = gguf.length > 5e7 ? 0n : x.bl_new(gguf.length)')
+    await page.context().route('**/js/worker-engine.js', starved)
+    await openDrawer(page)
+    const before = hits
+    for (let attempt = 0; attempt < 2; attempt++) { // from the network, then from the cache
+      await loadButton(page).click()
+      await drawer(page).getByText('short of memory').waitFor({ timeout: 90000 })
+      assert.equal(hits, before + 1, `downloads after attempt ${attempt + 1}`)
+    }
+    await page.context().unroute('**/js/worker-engine.js', starved)
+    await page.reload()
+    await page.locator('#receipts-drawer:not([hidden])').waitFor()
+    await openDrawer(page)
+    await loadModel(page)
+    assert.equal(hits, before + 1, 'the cached file was kept')
+  })
+
+  scenarios['a damaged cache entry is dropped and downloaded once'] = () => on({}, async page => {
+    await takenOver(page)
+    await page.evaluate(key => new Promise((ok, no) => {
+      const open = indexedDB.open('onebitliar', 1)
+      open.onupgradeneeded = () => open.result.createObjectStore('models')
+      open.onsuccess = () => {
+        const t = open.result.transaction('models', 'readwrite')
+        t.objectStore('models').put({ bytes: new ArrayBuffer(1000), saved: 0 }, key)
+        t.oncomplete = () => { open.result.close(); ok() }
+        t.onerror = () => no(t.error)
+      }
+      open.onerror = () => no(open.error)
+    }), model.sha256)
+    await openDrawer(page)
+    const before = hits
+    await loadModel(page)
+    assert.equal(hits, before + 1)
+  })
+
+  scenarios['wrong model bytes are refused and not cached'] = () => on({}, async page => {
+    await openDrawer(page)
+    const before = hits
+    next = ['junk']
+    await loadButton(page).click()
+    await drawer(page).getByText("didn't download correctly").waitFor({ timeout: 60000 })
+    await loadModel(page)
+    assert.equal(hits, before + 2)
+  })
+
+  const otherModule = r => r.fulfill({ contentType: 'application/wasm', body: Buffer.concat([fs.readFileSync(WASM), Buffer.from([0, 2, 1, 97])]) }) // one empty custom section
+  scenarios['another grammar module is refused before the model is fetched'] = () => on({ routes: [['**/wasm/blood_grammar.wasm', otherModule]] }, async page => {
+    await openDrawer(page)
+    const before = hits
+    await loadButton(page).click()
+    await drawer(page).getByText('not the one these rows were made with').waitFor()
+    assert.equal(hits, before)
+  })
+
+  const noSimd = script('web/js/eval-worker.js', 'new Uint8Array([0, 97, 115, 109,', 'new Uint8Array([1, 97, 115, 109,') // the probe no longer validates
+  scenarios['without SIMD the scalar build loads and re-runs to the same bits'] = () => on({}, async (page, { requests }) => {
+    // Cache the model first: a worker script served by a route may not fetch from the loopback model server.
+    await openDrawer(page)
+    await loadModel(page)
+    await page.context().route('**/js/eval-worker.js', noSimd)
+    await page.reload()
+    await page.locator('#receipts-drawer:not([hidden])').waitFor()
+    await openDrawer(page)
+    await loadModel(page)
+    assert.ok(requests.some(u => u.endsWith('onebitliar_scalar.wasm')), 'the scalar build')
+    assert.match(await rerun((await rowsOf(page, 'blimp')).first()), /Same result/)
+  })
+
+  const otherSelftest = r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...manifest, models: manifest.models.map(m => m.model_id === 3 ? { ...m, url: `http://127.0.0.1:${models.address().port}/${MODEL_NAME}`, selftest: { ...m.selftest, final: '0'.repeat(64) } } : m) }) })
+  scenarios['a failed self-test is said out loud'] = () => on({ routes: [['**/wasm/manifest.json', otherSelftest]] }, async page => {
+    await openDrawer(page)
+    await loadModel(page)
+    assert.ok((await drawer(page).innerText()).includes('results here can differ'))
   })
 
   for (const [scheme, width] of [['light', 375], ['dark', 375], ['light', 1280], ['dark', 1280]]) {
