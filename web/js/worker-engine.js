@@ -383,7 +383,8 @@ function serve(scope) {
 
   async function load({ key, simd: wanted = 'auto' }, signal) {
     const model = manifest.models.find(m => m.key === key) ?? fail('model_fetch', `unknown model ${key}`)
-    const simd = typeof wanted === 'boolean' ? wanted : WebAssembly.validate(SIMD_PROBE), build = manifest.builds.find(b => b.simd === simd && b.abi === manifest.abi)
+    // simd: false forces the scalar build. Nothing can force the SIMD build onto a browser that cannot run it.
+    const simd = wanted !== false && WebAssembly.validate(SIMD_PROBE), build = manifest.builds.find(b => b.simd === simd && b.abi === manifest.abi)
     let wasm = builds.get(build.url)
     if (!wasm) {
       try {
@@ -573,7 +574,7 @@ export class EngineClient {
   }
   manifest() { return this.#start() }
   isCached(key) { return this.#call('isCached', { key }) }
-  /** simd: 'auto' picks the build this browser can run; true or false picks one. Both write the same bits. */
+  /** simd: false forces the scalar build; 'auto' and true use SIMD where the browser can run it. Both write the same bits. */
   load(key, { simd = 'auto' } = {}) { return this.#call('load', { key, simd }) }
   story({ text, seed, temp_centi, n_gen, forks } = {}) { return this.#call('story', { text, seed, temp_centi, n_gen, forks }) }
   forkChoices(story, position) { return this.#call('forkChoices', { receipt: story.receipt, position }) }

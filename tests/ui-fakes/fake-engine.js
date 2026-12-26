@@ -133,12 +133,12 @@ export class EngineClient {
 
   // Half a millisecond a token on the SIMD build, two on the scalar one: a test can see the speed change.
   #telemetry(tokens) {
-    const msPerToken = this.#simd ? 0.5 : 2
-    return { elapsedMs: tokens * msPerToken, tokPerSec: 1000 / msPerToken, allocsDelta: cfg.allocs ?? 0 }
+    const msPerToken = cfg.coarseClock ? 0 : this.#simd ? 0.5 : 2
+    return { elapsedMs: tokens * msPerToken, tokPerSec: msPerToken ? 1000 / msPerToken : null, allocsDelta: cfg.allocs ?? 0 }
   }
 
   #tokens(job, { words }) {
-    for (const w of words) for (const fn of this.#listeners.token) fn({ job, index: w.start, text: w.text, dtMs: this.#simd ? 0.5 : 2, allocs: 0 })
+    for (const w of words) for (const fn of this.#listeners.token) fn({ job, index: w.start, text: w.text, dtMs: cfg.coarseClock ? 0 : this.#simd ? 0.5 : 2, allocs: 0 })
   }
 
   // While cfg.hold names this kind of call, it waits until the test calls globalThis.__release().

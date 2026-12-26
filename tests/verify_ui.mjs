@@ -1167,6 +1167,18 @@ scenarios['the telemetry strip states only what is true of the committed engine'
   })
 }
 
+scenarios['a clock too coarse to time a run shows a dash, not the last figure'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('#t-toks', { hasText: '2,000 tok/s' }).waitFor()
+    await page.evaluate(() => { globalThis.__fake.coarseClock = true })
+    await page.locator('#own-text').fill('The cat')
+    await page.locator('#own-text').press('Enter')
+    await page.locator('#t-toks', { hasText: '— tok/s' }).waitFor({ timeout: 5000 })
+    assert.equal(await page.locator('#t-ms').textContent(), '— ms/tok')
+  })
+}
+
 scenarios['the SIMD switch reloads the other build, replays the prompt and compares the final hash'] = async () => {
   await on({}, async page => {
     await toPlay(page)
@@ -1647,6 +1659,15 @@ scenarios['worker core: each step is timed and its heap allocations counted'] = 
   assert.deepEqual(Object.keys(telemetry), ['elapsedMs', 'tokPerSec', 'allocsDelta'])
   assert.equal(telemetry.allocsDelta, 0, 'decoding allocates nothing')
   assert.ok(telemetry.elapsedMs > 0 && telemetry.tokPerSec > 0, JSON.stringify(telemetry))
+  // A coarse browser clock can read the same time throughout: then there is no speed to state. No await while it is
+  // stubbed, so no other scenario sees it.
+  let frozen
+  performance.now = () => 0
+  try {
+    const run = engine.steps({ prompt_ids: [1, 403], n_gen: 2, seed: 1, temp_centi: 80, forks: [] })
+    while (!(frozen = run.next()).done);
+  } finally { delete performance.now }
+  assert.deepEqual([frozen.value.telemetry.elapsedMs, frozen.value.telemetry.tokPerSec], [0, null])
 }
 
 scenarios['real worker: the SIMD choice can be forced, the hashes stay the same, and tokens carry timings'] = async () => {
@@ -1680,6 +1701,23 @@ scenarios['real worker: the SIMD choice can be forced, the hashes stay the same,
   })
 }
 
+scenarios['real worker: a browser without SIMD gets the scalar build even when SIMD is asked for'] = async () => {
+  await on({ real: true }, async page => {
+    await page.locator('#label', { hasText: LIVE }).waitFor({ timeout: 30000 })
+    // The worker's probe no longer validates, as on a browser without SIMD.
+    const source = read('web/js/worker-engine.js'), probe = 'new Uint8Array([0, 97, 115, 109,'
+    assert.equal(source.split(probe).length, 2)
+    await page.context().route('**/js/worker-engine.js', r => r.fulfill({ contentType: 'text/javascript', body: source.replace(probe, 'new Uint8Array([1, 97, 115, 109,') }))
+    const info = await page.evaluate(async url => {
+      const { EngineClient } = await import(url)
+      const client = new EngineClient(), got = await client.load('stories260K', { simd: true })
+      client.dispose()
+      return got
+    }, new URL('js/worker-engine.js', server.url).href)
+    assert.deepEqual([info.simd, info.engine_id], [false, '025d550b'])
+  })
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 const only = args.find(a => a.startsWith('--only='))?.slice(7)
 // script/test_fast must finish in 20 s with the other suites beside it, so the slow focus, cancel and animation paths
@@ -1696,7 +1734,8 @@ const runOne = async ([name, run]) => {
   catch (error) { failed.push(name); console.log(`FAIL ${name}\n  ${error.message.split('\n').slice(0, 40).join('\n  ')}`) }
 }
 for (const entry of quiet) await runOne(entry)
-await Promise.all(Array.from({ length: 6 }, async () => { while (busy.length) await runOne(busy.shift()) }))
+// In full mode this runs beside the protocol suite's timing checks, so it takes fewer cores.
+await Promise.all(Array.from({ length: FAST ? 6 : 3 }, async () => { while (busy.length) await runOne(busy.shift()) }))
 await browser.close()
 server.close()
 console.log(`verify_ui (${BROWSER}${FAST ? ', fast' : ''}): ${queue.length - failed.length} of ${queue.length} passed`)

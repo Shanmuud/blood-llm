@@ -249,10 +249,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   // ---- the telemetry strip: live numbers from the engine, and nothing it did not measure ------------------------
   const recent = [] // milliseconds of the latest tokens, for the sparkline
   function speed(tokPerSec) {
-    if (!tokPerSec) return // a coarse clock read nothing: keep the last number
+    // A coarse clock can read nothing. The last figure may belong to another run or build, so show a dash.
     const ms = 1000 / tokPerSec
-    byId('t-toks').textContent = `${Math.round(tokPerSec).toLocaleString('en-US')} tok/s`
-    byId('t-ms').textContent = `${ms.toFixed(ms < 10 ? 2 : 1)} ms/tok`
+    byId('t-toks').textContent = `${tokPerSec ? Math.round(tokPerSec).toLocaleString('en-US') : '—'} tok/s`
+    byId('t-ms').textContent = `${tokPerSec ? ms.toFixed(ms < 10 ? 2 : 1) : '—'} ms/tok`
   }
   function sample(dtMs) {
     if (dtMs === undefined) return
