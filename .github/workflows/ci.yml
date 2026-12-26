@@ -1,0 +1,70 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+env: { BLOOD_VERSION: 0.0.23, LLVM_VERSION: "23" }
+jobs:
+  engine:                       # real x86-64 and real ARM64: build, gate, native = WASM = golden, all tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, asset: linux-arm64 }
+          - { os: macos-15, asset: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - name: Show the real CPU
+        run: uname -m; (lscpu || sysctl -n machdep.cpu.brand_string) | head -20
+      - name: LLVM tools
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install llvm lld
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"; echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          else
+            curl -fsSL https://apt.llvm.org/llvm.sh -o llvm.sh && sudo bash llvm.sh "$LLVM_VERSION"
+            sudo apt-get install -y "llvm-$LLVM_VERSION" "lld-$LLVM_VERSION"
+            echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Blood toolchain, checked against the release checksums
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "blood-$BLOOD_VERSION-${{ matrix.asset }}.tar.gz" -p SHA256SUMS.txt
+          grep "${{ matrix.asset }}" SHA256SUMS.txt > sum.txt
+          sha256sum -c sum.txt || shasum -a 256 -c sum.txt
+          mkdir -p "$HOME/.blood" && tar xzf blood-*.tar.gz -C "$HOME/.blood" --strip-components=1
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: npm ci && npx playwright install --with-deps chromium
+      - run: node script/fetch_models.mjs
+      - run: bash script/test
+  browsers:                     # the committed .wasm files in every browser
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+        browser: [chromium, firefox, webkit]
+        include:
+          - { os: macos-15, browser: safari }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: node script/fetch_models.mjs stories260K stories15M-q4_0
+      - if: matrix.browser != 'safari'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Real Safari (Playwright's WebKit is not Safari)
+        if: matrix.browser == 'safari'
+        run: sudo safaridriver --enable
+      - run: node tests/browser_parity.mjs ${{ matrix.browser }}
+      - name: The page itself, once Ticket 3 has added its test
+        if: matrix.browser != 'safari' && hashFiles('tests/verify_ui.mjs') != ''
+        run: node tests/verify_ui.mjs --browser=${{ matrix.browser }}
