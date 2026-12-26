@@ -1,11 +1,13 @@
 // ONE BIT LIAR, the page (PLAN.md 5.5 and 7.3). Every node is built with createElement and filled as text.
 // Only a verdict with code 'tamper_detected' is ever worded or coloured as a lie.
-import { decodeFragment } from './receipt.js'
+import { LIMITS, decodeFragment } from './receipt.js'
 
 const LIVE = 'Re-run live in your tab ✓'
 const RECORDED = 'Recorded round'
 const QUESTION = 'One of these AIs was tampered with. Tap the liar.'
 const OFF = "This browser can't run the live parts, so this round stays recorded."
+const NO_ROUND = "The recorded round didn't load."
+const FULL = `A link can carry ${LIMITS.forks} swapped words. Pick an earlier word, or dare a friend with this one.`
 const STARTING = 'Starting the model…'
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
 const NEUTRAL = 'Something went wrong here. Try again.'
@@ -209,11 +211,15 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const getDemo = () => demoRequest ??= fetch(new URL(demoUrl, root.baseURI)).then(async response => {
     if (!response.ok) throw new Error(`recorded round: ${response.status}`)
     return demo = await response.json()
+  }).catch(error => {
+    demoRequest = null // the next attempt asks again
+    throw error
   })
 
   const live = { status: 'pending', story: null, run: null }
   function takeover() {
     return live.run ??= (async function replayRecording() {
+      live.status = 'pending'
       try {
         await getDemo()
         await startEngine()
@@ -226,7 +232,9 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         Object.assign(live, { status: 'ok', story: replay })
       } catch (error) {
         if (error?.code === 'cancelled') { live.run = null; return takeover() }
-        live.status = 'off'
+        // Without the recorded round nothing was learned about this browser: leave the takeover to be run again.
+        live.status = demo ? 'off' : 'lost'
+        if (!demo) live.run = null
       }
       // Only the label changes: nothing moves and nothing reloads.
       const label = root.getElementById('label'), note = root.getElementById('live-note')
@@ -299,6 +307,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       const current = show('play', 'Make your own', [
         panel(null, story(demo.words)),
         el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
+        live.status === 'off' && actions(button('Back to the start', () => guessScreen())),
       ], { focus })
       if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') playScreen({ focus: false }) })
       return
@@ -400,6 +409,14 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       return
     }
     if (owned.size) cancel() // a version still growing is dropped for this newer tap
+    // A link with more swaps than this would not open, so the next one is not offered.
+    if (source.receipt.forks.filter(([at]) => at < position).length >= LIMITS.forks) {
+      const done = button('Close', close)
+      box.replaceChildren(el('p', { text: FULL }), actions(done))
+      announce(FULL)
+      done.focus()
+      return
+    }
     const id = source.receipt.model_id, stale = () => mine !== choosing || !box.isConnected
     if (!sized && await absent(modelFor(id))) {
       if (!stale()) needsClick(box, id, () => openChoices(source, word, origin, section, true), button('Close', close))
@@ -477,19 +494,17 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const model = modelFor(modelId)
     const seed = rng.getRandomValues(new Uint32Array(1))[0]
     for (const line of main.querySelectorAll('#own-status, #model-status')) line.replaceChildren()
-    if (!sized && await absent(model)) {
-      if (latest()) {
-        writing = false
-        needsClick(status, modelId, () => newStory(text, modelId, status, origin, true))
-      }
-      return
-    }
-    if (!latest()) return
-    const progress = progressNote(modelId, 'Writing your story…')
-    status.replaceChildren(progress.note, ' ', button('Cancel', cancel))
-    status.scrollIntoView({ block: 'nearest' })
-    announce(progress.note.textContent)
+    let progress
     try {
+      if (!sized && await absent(model)) {
+        if (latest()) needsClick(status, modelId, () => newStory(text, modelId, status, origin, true))
+        return
+      }
+      if (!latest()) return
+      progress = progressNote(modelId, 'Writing your story…')
+      status.replaceChildren(progress.note, ' ', button('Cancel', cancel))
+      status.scrollIntoView({ block: 'nearest' })
+      announce(progress.note.textContent)
       const next = await task(() => withModel(modelId, () => engine.story({ text, seed, temp_centi: 80, n_gen: model.story_tokens, forks: [] })))
       if (!latest()) return
       play = { story: next, text, seed, temp_centi: 80, n_gen: model.story_tokens, modelId, fork: null }
@@ -504,7 +519,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       if (held) origin?.focus()
     } finally {
       if (request === requests) writing = false
-      progress.finished()
+      progress?.finished()
     }
   }
 
@@ -512,11 +527,13 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   function dareScreen(source) {
     const title = 'Send this to a friend. Can they tell?'
     if (!source) {
+      const lost = live.status === 'lost' && !demo
       const current = show('dare', title, [
-        el('p', { class: 'muted', text: live.status === 'off' ? OFF : STARTING }),
+        el('p', { class: 'muted', text: lost ? NO_ROUND : live.status === 'off' ? OFF : STARTING }),
+        lost && actions(button('Try again', () => { takeover(); dareScreen() }, 'primary')),
         demo && actions(button('Back to the start', () => guessScreen())),
       ])
-      if (live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') dareScreen(live.story) })
+      if (!lost && live.status !== 'off') takeover().then(() => { if (current() && live.status !== 'pending') dareScreen(live.story) })
       return
     }
     const status = el('p', { id: 'dare-status' })
@@ -690,6 +707,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     else lines.push('Nothing is claimed about whoever sent it.')
     if (guess && (accused || verified)) lines.push(`You guessed ${(guess === 'Honest') === verified ? 'right' : 'wrong'}.`)
 
+    // Not offered when there is nothing to send and no way to make it.
+    const dare = (honest || play || live.status !== 'off') && button('Dare someone back', () => dareScreen(honest ?? play?.story ?? live.story), retry ? '' : 'primary')
     const shown = words && (accused || verified) && panel('The story in the link', accused && verdict.step !== null ? marked(words, verdict.step) : story(words))
     show('verdict', title, [
       el('div', { id: 'result' }, ...lines.map(text => el('p', { text }))),
@@ -697,8 +716,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       el('details', { class: 'proves' }, el('summary', { text: 'What this proves' }), el('p', { text: PROVES })),
       actions(
         retry && button('Try again', retry, 'primary'),
-        // Not offered when there is nothing to send and no way to make it.
-        (honest || play || live.status !== 'off') && button('Dare someone back', () => dareScreen(honest ?? play?.story ?? live.story), retry ? '' : 'primary'),
+        dare,
+        !retry && !dare && demo && button('Back to the start', () => guessScreen(), 'primary'),
       ),
     ], { tone: accused ? 'lie' : verified ? 'ok' : '', icon: accused ? '✕' : verified ? '✓' : '?' })
     announce([title, ...lines].join(' '))
@@ -708,13 +727,15 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
   const isLink = hash => /^#[fr]=/.test(hash)
   view.addEventListener('hashchange', () => { if (isLink(view.location.hash)) openLink(view.location.hash) })
 
-  app.ready = isLink(view.location.hash) ? openLink(view.location.hash) : getDemo().then(() => {
+  const openRound = () => getDemo().then(() => {
     guessScreen()
     // After the first paint, so the cards can be tapped before any engine work starts.
     view.requestAnimationFrame(() => view.setTimeout(takeover))
   }, () => {
-    show('guess', QUESTION, [el('p', { text: "The recorded round didn't load. Reload to try again." })])
+    show('guess', QUESTION, [el('p', { text: NO_ROUND }), actions(button('Try again', openRound, 'primary'))])
+    announce(NO_ROUND)
   })
+  app.ready = isLink(view.location.hash) ? openLink(view.location.hash) : openRound()
 
   // Ticket 4's drawer (PLAN.md 5.5): shown only when its module is there.
   const drawer = root.getElementById('receipts-drawer')

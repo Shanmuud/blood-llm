@@ -26,7 +26,7 @@ const STORY = DEMO.words.map(w => w.text).join('')
 const server = await serve()
 const browser = await playwright[BROWSER].launch()
 
-async function open({ fake = {}, hash = '', width = 375, height = 667, scheme = 'light', motion = 'reduce', real = false, side = 0, touch = false, demo = DEMO, evals = null, allow = [], serif } = {}) {
+async function open({ fake = {}, hash = '', width = 375, height = 667, scheme = 'light', motion = 'reduce', real = false, side = 0, touch = false, demo = DEMO, evals = null, allow = [], serif, round = null } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: scheme, reducedMotion: motion, hasTouch: touch })
   const page = await context.newPage(), errors = []
   // Until Ticket 4 adds web/js/evals.js, asking for it is a 404 that Chromium and WebKit always log (PLAN.md 5.5).
@@ -45,7 +45,7 @@ async function open({ fake = {}, hash = '', width = 375, height = 667, scheme = 
   }, { fake, side, real })
   if (!real) {
     await context.route('**/js/worker-engine.js', r => r.fulfill({ contentType: 'text/javascript', body: FAKE }))
-    await context.route('**/data/recorded-demo.json', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify(demo) }))
+    await context.route('**/data/recorded-demo.json', r => r.fulfill(round?.down ? { status: 503 } : { contentType: 'application/json', body: JSON.stringify(demo) }))
     if (evals) await context.route('**/js/evals.js', r => r.fulfill({ contentType: 'text/javascript', body: evals }))
   }
   if (serif) await context.route('**/styles.css', r => r.fulfill({ contentType: 'text/css', body: read('web/styles.css').replace(/--serif: [^;]+;/, `--serif: ${serif};`) }))
@@ -782,6 +782,87 @@ scenarios['a model the worker no longer holds is loaded again on the next tap'] 
     await park.click()
     await page.locator('button.choice').first().waitFor()
     assert.equal((await calls(page, 'load')).length, loads + 1)
+  })
+}
+
+scenarios['a story takes 16 swapped words at most, so its link always opens'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const swap = async word => {
+      await word.click()
+      await page.locator('button.choice').first().click()
+      await page.locator('#choices').waitFor({ state: 'detached' })
+    }
+    const mine = page.locator('#fork button.word')
+    const lastForks = async () => (await calls(page, 'story')).at(-1).forks
+    await swap(page.locator('.story button.word').first())
+    for (let i = 1; i < 16; i++) await swap(mine.nth(i))
+    assert.equal((await lastForks()).length, 16)
+    const asked = (await calls(page, 'forkChoices')).length
+    await mine.nth(16).click()
+    await page.locator('#choices').getByText('A link can carry 16 swapped words. Pick an earlier word, or dare a friend with this one.').waitFor()
+    assert.equal(await active(page), 'Close')
+    assert.equal((await calls(page, 'forkChoices')).length, asked, 'nothing is asked of the model for a swap that cannot be made')
+    await button(page, 'Close').click()
+    await swap(mine.nth(15)) // the last swapped word can still be swapped again
+    assert.equal((await lastForks()).length, 16)
+    await button(page, 'Dare a friend').click()
+    await button(page, 'Send it honest').click()
+    await headline(page, 'Your link is ready')
+    assert.equal(decodeFragment(new URL(await page.locator('#link').inputValue()).hash).forks.length, 16)
+    await button(page, 'Back to the story').click()
+    await swap(mine.nth(2)) // and an earlier one, which drops the swaps after it
+    assert.equal((await lastForks()).length, 3)
+  })
+}
+
+scenarios['leaving while the page looks for a saved model does not leave words blocked'] = async () => {
+  await on({}, async page => {
+    await backToA15MStory(page)
+    await set(page, { cacheDelay: 600 })
+    await page.locator('#own-text').fill('Tom had a dog')
+    await button(page, 'Start').click()
+    await button(page, 'Dare a friend').click()
+    await button(page, 'Back to the story').click()
+    await page.waitForTimeout(800)
+    await page.locator('.story button.word', { hasText: 'park' }).click()
+    await page.locator('#choices').getByText('This story needs a 19 MB model').waitFor()
+  })
+}
+
+scenarios['a recorded round that did not load can be tried again'] = async () => {
+  const round = { down: true }, allow = ['data/recorded-demo.json']
+  await on({ round, allow }, async page => {
+    await page.locator('main p', { hasText: "The recorded round didn't load." }).waitFor()
+    round.down = false
+    await button(page, 'Try again').click()
+    await headline(page, 'Tap the liar')
+    await page.locator('#label', { hasText: LIVE }).waitFor()
+  })
+  round.down = true
+  await on({ round, allow, hash: '#r=zzzz' }, async page => {
+    await button(page, 'Dare someone back').click()
+    await page.locator('main p', { hasText: "The recorded round didn't load." }).waitFor()
+    assert.doesNotMatch(await main(page), /browser can't run/, 'a failed download is not the browser')
+    await button(page, 'Try again').click() // still down: the offer stays
+    await button(page, 'Try again').waitFor()
+    round.down = false
+    await button(page, 'Try again').click()
+    await button(page, 'Send it honest').waitFor()
+  })
+}
+
+scenarios['a screen without live parts still has a way back'] = async () => {
+  await on({ fake: { loadError: 'model_fetch' } }, async page => {
+    await headline(page, 'Tap the liar')
+    await page.locator('#live-note:not([hidden])').waitFor()
+    await playRound(page)
+    await button(page, 'Back to the start').click()
+    await headline(page, 'Tap the liar')
+    await page.evaluate(() => { location.hash = '#r=zzzz' })
+    await headline(page, 'This link is damaged')
+    await button(page, 'Back to the start').click()
+    await headline(page, 'Tap the liar')
   })
 }
 

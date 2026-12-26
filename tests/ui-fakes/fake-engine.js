@@ -30,7 +30,11 @@ export class EngineClient {
     return this.#manifest ??= await (await fetch(new URL(this.#manifestUrl, document.baseURI))).json()
   }
 
-  async isCached(key) { return (cfg.cached ?? ['stories260K']).includes(key) }
+  // A plain timer: the real lookup cannot be cancelled either.
+  async isCached(key) {
+    if (cfg.cacheDelay) await new Promise(ok => setTimeout(ok, cfg.cacheDelay))
+    return (cfg.cached ?? ['stories260K']).includes(key)
+  }
 
   async load(key) {
     calls.push(['load', key])
