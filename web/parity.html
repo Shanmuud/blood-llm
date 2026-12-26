@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ONE BIT LIAR: parity check</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 0; padding: 1rem; max-width: 40rem; }
+  #banner { font-size: 4rem; font-weight: 800; text-align: center; border: 4px solid currentColor; border-radius: 1rem; padding: 1rem; }
+  #banner.pass { background: #0a6b2d; color: #fff; }
+  #banner.fail { background: #a40e0e; color: #fff; }
+  ul { list-style: none; padding: 0; font-family: ui-monospace, monospace; font-size: 0.9rem; }
+  li { border-bottom: 1px solid #8884; padding: 0.3rem 0; overflow-wrap: anywhere; }
+  li.fail { font-weight: 800; }
+  p { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Does your browser get the same numbers?</h1>
+<div id="banner" role="status" aria-live="polite">…</div>
+<p id="note">Running two models, twice each. The bigger one is a 19 MB download.</p>
+<p id="device"></p>
+<ul id="rows"></ul>
+
+<!-- A copy of the 260K and 15M parts of golden/engine.json, which a deployed page cannot reach. tests/verify_engine.mjs fails if they differ. -->
+<script type="application/json" id="golden">
+{
+"stories260K": {"n_greedy":100,"n_sampled":40,"temp_centi":80,"cases":[{"prompt_ids":[1,403,407,261,378],"greedy_final":"43277546f114cf153ced924461de42d466c18637729aace380ee43f44353e6b9","seed":20261226,"sampled_final":"bfb352b0c2fc68661ca3f4aa0041d37d250d63154c6b60cb0b06c1fd8af7a00c","greedy_all_logits_prefix":"618827015c1f7ddc275e99acad36bdcc"},{"prompt_ids":[1,317,269,274,287,263,377,267,265,282,295,433],"greedy_final":"ea058e0e2a6967ffb61508dd793ff73640b25e163c91031c8adbf72b6331a51d","seed":20261227,"sampled_final":"e2932d53615b04bc2c96e042939637f53f2ecf12c0f9c95effe75c73432615f3","greedy_all_logits_prefix":"d4e5af1a3a6f054b00f2c55c7968f732"},{"prompt_ids":[1,385,328,432,261,370,400,428],"greedy_final":"88afbc4eb8e2e884f1ce80c53ba74cdd9aae929084b336f3c5f62b8668bc15c7","seed":20261228,"sampled_final":"6d244b6982ce10c6afaf8fd88851302590dfe33987ac46af6e5e45d2ecb09fdb","greedy_all_logits_prefix":"99009c63065aa3f2becc9f137e1dcfbc"}]},
+"stories15M-q4_0": {"n_greedy":60,"n_sampled":40,"temp_centi":80,"cases":[{"prompt_ids":[1,9038,2501,263,931],"greedy_final":"f874dcd87283798c432c3fbfe23d08af023aba461536ade40656bd7a85b990bd","seed":20261226,"sampled_final":"694fc9041ff94ca6bee524e5cb8ffced51ce688228aa339c4f6ec439ada7a4d5","greedy_all_logits_prefix":"01fb28638fd6325c69c6f0363809a6ef"},{"prompt_ids":[1,365,2354,322,4335,3512,304,278,14089],"greedy_final":"8a365e609f2f3b832e2738cc58a286d825e31d24c3406dfe362e885277a69c9a","seed":20261227,"sampled_final":"c237a90386f39dbd294e4c42ea08cfcfd8dbdba654bed802400d01b21bfc449a","greedy_all_logits_prefix":"609214e216e87d61d302762f39638b54"},{"prompt_ids":[1,3118,2462,29892,263,4802,11203],"greedy_final":"1573d924e3a864400ce3a040dd77a1238c22a4e9b4095806595bdd09273086dd","seed":20261228,"sampled_final":"9ca295697b6cedeee709f91b4f8629ac13545bb50c1a769870f83271cf101adf","greedy_all_logits_prefix":"841b8b3739c932bd536da987b79db50a"}]}
+}
+</script>
+
+<script type="module">
+const NONE = 0xffffffff
+const SCRATCH = 1 << 20
+const BUILDS = ['onebitliar_simd.wasm', 'onebitliar_scalar.wasm']
+// 3,900 characters in all, from the alphabet a receipt link uses.
+const LONG = '#' + Array.from({ length: 3899 }, (_, i) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'[(i * 37 + 11) % 64]).join('')
+
+const $ = id => document.getElementById(id)
+const state = { done: false, pass: false, error: null, results: [], hash: { arrived: null, set: false }, userAgent: navigator.userAgent, cores: navigator.hardwareConcurrency ?? null }
+window.__parity = state
+
+function row(text, ok) {
+  const li = document.createElement('li')
+  li.textContent = (ok ? 'PASS  ' : 'FAIL  ') + text
+  if (!ok) li.className = 'fail'
+  $('rows').append(li)
+}
+
+const breathe = () => new Promise(ok => setTimeout(ok, 0))
+const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
+
+async function bytes(url) {
+  const r = await fetch(url)
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`)
+  return new Uint8Array(await r.arrayBuffer())
+}
+
+async function open(wasm, gguf, layers) {
+  const { instance } = await WebAssembly.instantiate(wasm, {})
+  const x = instance.exports
+  x.__wasm_call_ctors?.()
+  const s = x.blood_alloc(SCRATCH, 16) >>> 0
+  if (!s) throw new Error('out of memory')
+  const must = (code, what) => { if (code < 0) throw new Error(`${what}: ${code}`); return code }
+  const put = ids => new Uint32Array(x.memory.buffer, s, ids.length).set(ids)
+  const st = x.bl_new(gguf.length)
+  if (!st) throw new Error('bl_new failed')
+  for (let at = 0; at < gguf.length; at += SCRATCH) {
+    const c = gguf.subarray(at, at + SCRATCH)
+    new Uint8Array(x.memory.buffer, s, c.length).set(c)
+    must(x.bl_append(st, s, c.length), 'bl_append')
+  }
+  must(x.bl_open(st, 128, s, 1), 'bl_open')
+  const h = new DataView(x.memory.buffer).getBigUint64(s, true)
+  const step = (parent, toks) => { put(toks); return must(x.bl_eval(h, parent, s, toks.length, 2), 'bl_eval') }
+  return {
+    async run({ prompt_ids, n_gen, seed, temp_centi }) {
+      put(prompt_ids)
+      must(x.bl_begin(h, 1, seed, temp_centi, s, prompt_ids.length), 'bl_begin')
+      let node = NONE
+      for (let i = 0; i < prompt_ids.length; i += 8) node = step(node, prompt_ids.slice(i, i + 8))
+      for (let i = 0; i < n_gen; i++) {
+        node = step(node, [must(x.bl_choose(h, node), 'bl_choose')])
+        if (i % 10 === 9) await breathe()
+      }
+      const n = (layers + 2) * 32
+      must(x.bl_chain(h, node, s, n), 'bl_chain')
+      return hex(new Uint8Array(x.memory.buffer, s + n - 32, 32))
+    },
+    free() { x.bl_free(h) },
+  }
+}
+
+// A link lives in the fragment, so the browser must hand back every character, both on arrival and after a change.
+function hashRoundTrip() {
+  const before = location.href
+  if (location.hash.length > 1) state.hash.arrived = location.hash === LONG
+  location.hash = LONG
+  state.hash.set = location.hash === LONG
+  history.replaceState(null, '', before)
+  const ok = state.hash.set && state.hash.arrived !== false
+  row(`a ${LONG.length}-character link survives the address bar`, ok)
+  return ok
+}
+
+async function main() {
+  $('device').textContent = `${navigator.userAgent} · ${state.cores ?? 'unknown'} CPU threads`
+  let ok = hashRoundTrip()
+  const manifest = await (await fetch('wasm/manifest.json')).json()
+  const golden = JSON.parse($('golden').textContent)
+  // tests/browser_parity.mjs serves the 15M file itself. Only a local page may be pointed somewhere else.
+  const local = ['127.0.0.1', 'localhost'].includes(location.hostname)
+  const override = local ? new URLSearchParams(location.search).get('m15') : null
+
+  for (const key of Object.keys(golden)) {
+    const model = manifest.models.find(m => m.key === key), g = golden[key]
+    const gguf = await bytes(key.startsWith('stories15M') && override ? override : model.url)
+    const runs = [['self-test', model.selftest, model.selftest.final]]
+    g.cases.forEach((c, i) => {
+      runs.push([`case ${i} greedy`, { prompt_ids: c.prompt_ids, n_gen: g.n_greedy, seed: 0, temp_centi: 0 }, c.greedy_final])
+      runs.push([`case ${i} sampled`, { prompt_ids: c.prompt_ids, n_gen: g.n_sampled, seed: c.seed, temp_centi: g.temp_centi }, c.sampled_final])
+    })
+    for (const file of BUILDS) {
+      const build = file.includes('simd') ? 'simd' : 'scalar'
+      const engine = await open(await bytes('wasm/' + file), gguf, model.layers)
+      for (const [name, recipe, want] of runs) {
+        const got = await engine.run(recipe)
+        state.results.push({ model: key, build, name, got })
+        row(`${key} ${build} ${name}: ${got.slice(0, 8)}${got === want ? '' : ' expected ' + want.slice(0, 8)}`, got === want)
+        ok &&= got === want
+        await breathe()
+      }
+      engine.free()
+    }
+  }
+  return ok
+}
+
+function finish(pass) {
+  state.pass = pass
+  state.done = true
+  $('banner').textContent = pass ? 'PASS' : 'FAIL'
+  $('banner').className = pass ? 'pass' : 'fail'
+  $('note').textContent = pass ? 'Every hash matches.' : 'Something does not match. Scroll down for the failing lines.'
+}
+
+main().then(finish, e => {
+  state.error = String(e?.message ?? e)
+  row(state.error, false)
+  finish(false)
+})
+</script>
+</body>
+</html>

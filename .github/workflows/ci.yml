@@ -38,7 +38,8 @@ jobs:
           gh release download "v$BLOOD_VERSION" -R anomalyco/blood -p "blood-$BLOOD_VERSION-${{ matrix.asset }}.tar.gz" -p SHA256SUMS.txt
           grep "${{ matrix.asset }}" SHA256SUMS.txt > sum.txt
           sha256sum -c sum.txt || shasum -a 256 -c sum.txt
-          mkdir -p "$HOME/.blood" && tar xzf blood-*.tar.gz -C "$HOME/.blood" --strip-components=1
+          # The tarball has no top-level folder, and the compiler wants std-store/ beside the binary.
+          mkdir -p "$HOME/.blood/bin" && tar xzf blood-*.tar.gz -C "$HOME/.blood/bin"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: npm ci && npx playwright install --with-deps chromium
       - run: node script/fetch_models.mjs
