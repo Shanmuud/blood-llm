@@ -1,8 +1,8 @@
 # UI Design Rules
 
-Visual quality standards for ONE BIT LIAR (`web/`). The UI design reviewer reads this file and uses it to evaluate screenshots and code changes. The design below is Linear RIS-28; it replaces the light "paper" look of `PLAN.md` 7.3. The words and verdict rules of `PLAN.md` 1.3, 1.5 and 5.2 still hold.
+Visual quality standards for ONE BIT LIAR (`web/`). The UI design reviewer reads this file and uses it to evaluate screenshots and code changes. The design below is Linear RIS-28, with the stealth duel, the explainer and receipt URLs of RIS-32; it replaces the light "paper" look of `PLAN.md` 7.3. The words and verdict rules of `PLAN.md` 1.3, 1.5 and 5.2 still hold.
 
-**The brief:** a dark `blood-lang.org` workbench. It opens alive, shows what the engine is really doing, and lets a stranger flip one bit and watch the tab find it.
+**The brief:** a dark `blood-lang.org` workbench. In five seconds a stranger knows what this is: an honest engine and a 1-bit flipped engine side by side, writing the same words while their layer hashes split. It opens alive, shows what the engine is really doing, and lets them flip one bit and watch the tab find it.
 
 ## Design System
 
@@ -20,9 +20,9 @@ One dark theme (`color-scheme: dark`), whatever the operating system asks for.
 | `--ink` | `#F2F2F2` | headings, stories, figures, hashes, primary button fill |
 | `--ink-soft` | `#E3E1DD` | body text |
 | `--muted` | `#A2A2A2` | secondary text, words shared with the first story |
-| `--crimson` | `#DC1F3A` | brand, stamp, SIMD switch, current tab; text on it is `#FFFFFF` |
+| `--crimson` | `#DC1F3A` | brand, stamp, SIMD switch, current tab, the Replay button, the flipped card and step rules; text on it is `#FFFFFF`; never text on `--bg` (4.1:1) |
 | `--lie` | `#FF5C72` | only under `.lie`, which only a `tamper_detected` result gets |
-| `--ok` | `#34D399` | only for a `verified` result, never for a hash on its own |
+| `--ok` | `#34D399` | a `verified` result; in the duel, the honest card's top rule and the `✓ same` mark of a flipped hash equal to the honest one beside it. Never a hash on its own |
 | `--fork` | `#60A5FA` | your version, links, focus ring, search midpoint |
 
 No other colours. Dim with `--muted`, never with `opacity`. The page's grain is a data-URI noise at 5% alpha over `--bg`.
@@ -41,8 +41,12 @@ No other colours. Dim with `--muted`, never with `opacity`. The page's grain is 
 
 ### Layout
 
-- Header, telemetry strip, three tabs, screen, receipts drawer, credits. Page width 76rem at most; every screen but the lab is 45rem at most.
-- The lab is two columns from 62em (prompt, models and story on the left; hashes, fault lab and dare on the right), one column below.
+- Header, telemetry strip, three tabs, screen, How it works, receipts drawer, credits. Page width 76rem at most; every screen but the lab is 45rem at most.
+- The lab, top to bottom: the headline, a plain lede and the three steps (`01 RUN IN YOUR TAB`, `02 FLIP 1 WEIGHT BIT`, `03 CATCH IT BY HASH`); the duel bar (Replay stealth corruption, Flip a new 1-bit weight, the `IDENTICAL TEXT · 77/77 TOKENS` badge and where it diverged); the two duel cards; a forked version below them; then the controls card and the receipt URL card. On a laptop the duel starts above the fold.
+- The duel cards sit side by side from 48em, one column below. The honest card (`#first`) holds the only tappable story and its hashes (`#matrix`); the flipped card (`#flipped`) holds the flip's coordinates, its story as plain text and its hashes (`#flip-matrix`), each held against the honest one: `✓ same`, `≠ differs`, or the stamped `✕ L3 DIVERGED was …`. Both stories use 2.25rem line boxes so they read in lockstep.
+- Before any flip of their own, the duel shows the recorded round's flip, labelled "recorded round". Replay plays it without the engine. A story of their own shows no flip until they make one.
+- The controls and receipt cards are two columns from 62em.
+- How it works (`#how-it-works`) is static HTML outside `main`: four cards, two by two from 48em. It and the SIMD note are hidden on the link screens and the evals tab.
 - Up to 45em wide the top stays short: strip labels are for screen readers only, and the tabs share one row.
 - Opening Blind Guess scrolls its question to the top, so at 375 × 667 the question and both cards are on screen with nothing else to press.
 - A shared link opens the verifier alone: no tabs, badge, SIMD switch or run label, before or after the verdict.
@@ -58,6 +62,7 @@ No other colours. Dim with `--muted`, never with `opacity`. The page's grain is 
 - Speed comes from token timings in this tab. Size is the gzip size of the build in use. Allocations are the engine's own counter over answer tokens.
 - The SIMD switch is disabled until the engine has passed its self-test, and in a browser without SIMD. After a switch the lab says whether both builds gave the same final SHA-256.
 - A model that is not saved in the browser downloads only after a press on a button that states its size.
+- The SIMD note under the strip names both builds. It is hidden up to 45em, where How it works says the same.
 
 ## Screenshot Capture
 
@@ -65,7 +70,7 @@ No other colours. Dim with `--muted`, never with `opacity`. The page's grain is 
 
 ## Navigation
 
-Three tabs: **X-Ray & Tamper Lab** (default), **Blind Guess** (`guess` → `reveal`, then into the lab) and **Verified Evals** (opens the receipts drawer; nothing heavy loads before that). A dare link is made inside the lab or on the `dare` screen. From a link: `checking` / `landing` → `verdict`. Focus moves to each new headline; a visitor who is elsewhere on the page (the credits, the drawer) is not pulled away, and the headline is announced instead. One `aria-live="polite"` region announces results.
+Three tabs: **X-Ray & Tamper Lab** (default), **Blind Guess** (`guess` → `reveal`, then into the lab) and **Verified Evals** (opens the receipts drawer; nothing heavy loads before that). A receipt URL is made inside the lab, or on the `dare` screen ("Make a verifiable receipt URL.") reached from a verdict by "Make your own receipt". From a link: `checking` / `landing` → `verdict`. Focus moves to each new headline; a visitor who is elsewhere on the page (the credits, the drawer) is not pulled away, and the headline is announced instead. One `aria-live="polite"` region announces results.
 
 ## Visual Standards
 
@@ -78,7 +83,9 @@ Three tabs: **X-Ray & Tamper Lab** (default), **Blind Guess** (`guess` → `reve
 
 - Only the verdict `tamper_detected` may use the words *liar, lie, caught, tampered, cheated* or the `--lie` colour on the verdict screen. The lab stamps a word only on that verdict.
 - Say "First word affected", never "the word they attacked". Say "Found in N comparisons", never that it replaced a full run.
-- Every dare link, preview and share text reads the same whether the story is honest or not.
+- Every receipt URL box, preview and share text reads the same whether the story is honest or flipped. The flipped receipt carries the flip on screen. With only the recorded flip on screen, it makes a new flip of the story and the cards then show that one, so the URL and the cards never disagree.
+- A flip or a search the visitor walks away from is never left half-shown: on the way back the card shows the recorded flip or the finished search.
+- No dare copy: never "Dare a friend", "Dare someone back" or "Send this to a friend. Can they tell?" (RIS-32 overrides that line of `PLAN.md` 7.3). Receipts are for checking in another browser or on a phone.
 
 ## Accessibility Requirements
 
@@ -90,5 +97,6 @@ Three tabs: **X-Ray & Tamper Lab** (default), **Blind Guess** (`guess` → `reve
 ## Exceptions / Intentional Violations
 
 - The 1 px side padding on story words, and underline and border widths, are typographic, not spacing.
+- The flipped story is plain text: only the honest story can be tapped.
 - **Words inside a story are buttons with 32 px line boxes, not 48 px targets.** `PLAN.md` 7.3 asks for this: running text at 48 px per word would not read as a story. Line boxes never overlap.
-- The brand badge reads "ONE BIT LIAR", the guess screen's question says "tampered" and "liar", and so do the reveal, the two landing buttons and "Hide one lie". The accusation rule applies to verdicts; the badge is hidden on the link screens.
+- The brand badge reads "ONE BIT LIAR", the guess screen's question says "tampered" and "liar", and so do the reveal and the two landing buttons. How it works says "lie" and "caught", so it is never shown on a link screen. The accusation rule applies to verdicts; the badge is hidden on the link screens.

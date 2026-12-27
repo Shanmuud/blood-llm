@@ -82,6 +82,10 @@ export class EngineClient {
     const r = story.receipt
     const lied = await this.#make({ ...r, n_gen: r.gen_ids.length, lie: true })
     lied.words = story.words
+    // As in a real chain, every link from the flipped one (token 26, L3) onward differs; the final link keeps the
+    // flipped run's final hash.
+    const width = r.layers + 2, from = 25 * width + 1 + 3, links = lied.receipt.links
+    for (let link = from; link < links.length / 32 - 1; link++) if (link % width) links.fill(0xa5, link * 32, link * 32 + 4)
     lied.telemetry = this.#telemetry(r.prompt_ids.length + r.gen_ids.length)
     return { story: lied, tamper_spec: { tensor: 38, layer: 3, at: 937961, flip: 64, step: 25 }, draws: 1 }
   }

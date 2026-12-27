@@ -48,7 +48,7 @@ code { font-family: var(--mono); }
 .muted { color: var(--muted); }
 
 /* ---- top: brand, telemetry, tabs ---- */
-header, .strip, nav.tabs, main, #receipts-drawer, footer { max-width: var(--page); margin: 0 auto; padding-left: var(--s3); padding-right: var(--s3); }
+header, .strip, nav.tabs, main, #how-it-works, #receipts-drawer, footer { max-width: var(--page); margin: 0 auto; padding-left: var(--s3); padding-right: var(--s3); }
 header { padding-top: var(--s2); }
 .brand { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin: 0 0 var(--s2); }
 .drop { fill: var(--crimson); flex: none; }
@@ -66,20 +66,63 @@ canvas { max-width: 100%; }
 #simd:hover { border-color: var(--ink); }
 #simd:disabled, #simd:disabled:hover { background: var(--card); border-color: var(--line-strong); color: var(--muted); }
 #simd-status:not(:empty) { flex-basis: 100%; }
+/* The note sits between the label and the switch, so the top stays one row high on a laptop. */
+#simd-note { flex: 1 1 22rem; order: 1; font-size: 0.75rem; color: var(--muted); }
+#simd { order: 2; }
+#simd-status { order: 3; }
+#simd-note strong { color: var(--ink); }
 
 nav.tabs { display: flex; flex-wrap: wrap; gap: 1px; border-bottom: 1px solid var(--line); padding-bottom: var(--s1); }
 nav.tabs button { flex: 1 1 auto; background: var(--surface); border-color: var(--line); color: var(--muted); font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.04em; padding: var(--s1); }
 nav.tabs button[aria-current="page"] { color: var(--ink); background: var(--card); border-color: var(--line-strong); box-shadow: inset 0 -3px 0 var(--crimson); font-weight: 700; }
 
 /* A shared link opens the verifier alone: nothing from the lab, and no word of accusation before the verdict. */
-body:is([data-state="checking"], [data-state="landing"], [data-state="verdict"]) :is(nav.tabs, .badge, #simd, #simd-status, #label) { display: none; }
+body:is([data-state="checking"], [data-state="landing"], [data-state="verdict"]) :is(nav.tabs, .badge, #simd, #simd-note, #simd-status, #label, #how-it-works) { display: none; }
+body[data-tab="evals"] #how-it-works { display: none; }
 
 /* ---- the screen ---- */
 main { min-height: 100vh; min-height: 100svh; padding-top: var(--s2); padding-bottom: var(--s3); }
 body:not([data-state="play"]) main { max-width: 45rem; }
-.workbench { display: grid; gap: var(--s3); grid-template-columns: minmax(0, 1fr); align-items: start; }
-.col { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
-.col > :is(p, .actions) { margin: 0; }
+
+/* What this is, in plain words and three steps, above the duel that shows it. */
+.hero { margin: 0 0 var(--s2); }
+.lede { margin: 0 0 var(--s2); max-width: 62rem; color: var(--ink-soft); }
+.steps { list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; margin: 0; padding: 1px; background: var(--line); }
+.steps li { background: var(--surface); padding: var(--s1) var(--s2); font-size: 0.8125rem; color: var(--ink-soft); }
+.steps strong { display: block; color: var(--ink); font-size: 0.75rem; letter-spacing: 0.06em; padding-left: var(--s1); box-shadow: inset 3px 0 0 var(--crimson); }
+
+/* The stealth duel: the honest engine and the 1-bit flipped one, side by side. */
+.duel { display: flex; flex-direction: column; gap: var(--s3); }
+.duel-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.duel-bar .actions { margin: 0; }
+.duel-bar > :is(#flip-status, #flip-result) { flex-basis: 100%; margin: 0; }
+#flip-result h3 { margin-top: 0; }
+#flip-result p { margin: var(--s1) 0 0; }
+.duel-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
+.duel-status p { margin: 0; }
+#duel-badge { color: var(--ink); font-weight: 700; letter-spacing: 0.04em; padding: 0.125rem var(--s2); }
+.chip:empty { display: none; }
+.duel-cards { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); align-items: start; }
+.duel-card { border-top: 3px solid var(--line-strong); }
+.duel-card.honest { border-top-color: var(--ok); }
+.duel-card.flipped { border-top-color: var(--crimson); }
+.duel-card > h2 { margin-top: 0; }
+.duel-card > .story { margin-top: var(--s2); }
+.duel-card > .story { line-height: 2.25rem; } /* the same line boxes as the tappable story, so both read in lockstep */
+.matrix.lie h3 { color: var(--ink); }
+.matrix { margin-top: var(--s3); padding-top: var(--s2); border-top: 1px solid var(--line); }
+.matrix h3 { margin: 0; font-size: 0.8125rem; letter-spacing: 0.08em; text-transform: uppercase; }
+.matrix p { margin: var(--s1) 0 0; }
+.ahead { visibility: hidden; }
+.story span.stamp { font-weight: 700; padding: 0 2px; border-radius: var(--radius); }
+.story span.stamp::before { content: "✕ "; }
+button.crimson { background: var(--crimson); border-color: var(--crimson); color: var(--on-crimson); font-weight: 700; }
+button.crimson:hover { border-color: var(--ink); }
+button.crimson:disabled, button.crimson:disabled:hover { background: var(--card); border-color: var(--line-strong); color: var(--muted); }
+
+/* Below the duel: the prompt, model and sampling controls, and the receipt URL. */
+.lower { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); align-items: start; margin-top: var(--s4); }
+#controls > h3 { margin-top: var(--s3); font-size: 0.8125rem; letter-spacing: 0.08em; text-transform: uppercase; }
 
 /* Stories */
 .story { font: 1.125rem/1.6 var(--serif); margin: 0; white-space: pre-wrap; color: var(--ink); }
@@ -147,7 +190,7 @@ mark::before { content: "✕ "; }
 
 /* ---- layer hashes ---- */
 .hashes { display: flex; flex-wrap: wrap; gap: 1px; margin: var(--s2) 0; padding: 1px; background: var(--line); }
-.hashes .cell { flex: 1 1 6.5rem; background: var(--card); padding: 0.25rem var(--s1); }
+.hashes .cell { flex: 1 1 5rem; background: var(--card); padding: 0.25rem var(--s1); }
 .hashes .cell.stamp { background: var(--crimson); }
 .cell dt { font-size: 0.6875rem; color: var(--muted); }
 .cell dd { margin: 0; font-size: 0.875rem; color: var(--ink); }
@@ -155,6 +198,11 @@ mark::before { content: "✕ "; }
 .cell.stamp dt::before { content: "✕ "; }
 .cell.beam-mid { box-shadow: inset 0 -4px 0 var(--fork); }
 .cell small { display: block; font-size: 0.6875rem; }
+/* Each flipped hash against the honest one beside it: green means equal, and only that. */
+.hashes .cell dd small { color: var(--muted); }
+.hashes .cell.match dd small { color: var(--ok); }
+.lie .hashes .cell.diff dd small { color: var(--lie); }
+.hashes .cell.stamp dd small { color: var(--on-crimson); }
 #stream { font: 1.125rem/1.6 var(--serif); color: var(--muted); white-space: pre-wrap; }
 .final { display: block; color: var(--ink); font-size: 0.8125rem; word-break: break-all; }
 #matrix.pulsing .cell { animation: pulse 0.4s ease-out infinite alternate; }
@@ -171,8 +219,6 @@ mark::before { content: "✕ "; }
 .choices .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); margin-bottom: 0; }
 .choice { display: flex; flex-direction: column; justify-content: center; gap: 0.25rem; text-align: left; }
 .choice-p { color: var(--muted); font-size: 0.8125rem; }
-.timelines { display: grid; gap: var(--s3); grid-template-columns: minmax(0, 1fr); }
-.timelines h2 { margin-top: 0; }
 .fork-title { color: var(--fork); }
 progress { width: 100%; height: 0.5rem; accent-color: var(--fork); }
 .choice progress { display: block; height: 0.375rem; appearance: none; -webkit-appearance: none; border: 0; background: var(--line-strong); }
@@ -187,15 +233,28 @@ summary { min-height: var(--tap); padding: var(--s2) 0; cursor: pointer; }
 #receipts-drawer > summary { font-weight: 700; color: var(--ink); }
 body[data-tab="evals"] #receipts-drawer { max-width: 45rem; min-height: 100vh; border-top: 0; }
 footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; }
+
+/* How it works: static, outside the screen, so a shared link never shows it. */
+#how-it-works { padding-top: var(--s4); padding-bottom: var(--s4); border-top: 1px solid var(--line); }
+#how-it-works > h2 { margin-top: 0; }
+.explainer-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; padding: 1px; background: var(--line); }
+.explainer-grid article { background: var(--surface); padding: var(--s3); }
+.explainer-grid h3 { margin-top: 0; padding-left: var(--s2); font-size: 0.8125rem; letter-spacing: 0.08em; text-transform: uppercase; box-shadow: inset 3px 0 0 var(--crimson); }
+.explainer-grid p { font-size: 0.875rem; }
+.explainer-grid strong { color: var(--ink); }
 footer h2 { margin-top: 0; }
 footer ul { padding-left: var(--s4); }
 footer li { margin: var(--s1) 0; }
 
 @media (min-width: 45.0625em) {
   .cards { grid-template-columns: 1fr 1fr; }
+  .steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 48em) {
+  .duel-cards, .explainer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (min-width: 62em) {
-  .workbench { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+  .lower { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
 }
 /* A narrow screen keeps the top short: the figures say what they are, so their labels are for screen readers only,
    and the three tabs share one row. */
@@ -205,6 +264,7 @@ footer li { margin: var(--s1) 0; }
   .strip dd { font-size: 0.6875rem; }
   .controls { justify-content: space-between; gap: var(--s1); }
   .controls .chip, #simd { font-size: 0.6875rem; padding: var(--s1); }
+  #simd-note { display: none; }
   nav.tabs { flex-wrap: nowrap; }
   nav.tabs button { flex: 1 1 0; min-width: 0; font-size: 0.6875rem; letter-spacing: 0; padding: 0.25rem; line-height: 1.3; }
   h1 { font-size: 1.0625rem; }
