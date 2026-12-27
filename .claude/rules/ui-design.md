@@ -83,7 +83,8 @@ Three tabs: **X-Ray & Tamper Lab** (default), **Blind Guess** (`guess` → `reve
 
 - Only the verdict `tamper_detected` may use the words *liar, lie, caught, tampered, cheated* or the `--lie` colour on the verdict screen. The lab stamps a word only on that verdict.
 - Say "First word affected", never "the word they attacked". Say "Found in N comparisons", never that it replaced a full run.
-- Every receipt URL box, preview and share text reads the same whether the story is honest or flipped. The flipped receipt carries the flip on screen when there is one.
+- Every receipt URL box, preview and share text reads the same whether the story is honest or flipped. The flipped receipt carries the flip on screen. With only the recorded flip on screen, it makes a new flip of the story and the cards then show that one, so the URL and the cards never disagree.
+- A flip or a search the visitor walks away from is never left half-shown: on the way back the card shows the recorded flip or the finished search.
 - No dare copy: never "Dare a friend", "Dare someone back" or "Send this to a friend. Can they tell?" (RIS-32 overrides that line of `PLAN.md` 7.3). Receipts are for checking in another browser or on a phone.
 
 ## Accessibility Requirements

@@ -537,7 +537,9 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         el('p', { class: 'coords', text: `1 bit XORed in memory: tensor ${spec.tensor} · L${spec.layer} · byte ${spec.at} · mask 0x${mask} (layer ${spec.layer + 1} of ${duel.layers})${duel.recorded ? ', recorded round' : duel.which === 'fork' ? ', in a copy of ⑂ your version' : ''}` }),
         words, el('div', { id: 'flip-matrix', class: 'matrix', role: 'group', 'aria-label': 'Layer hashes, flipped engine' }))
       const total = duel.honest.ids.length, same = duel.honest.ids.filter((id, i) => id === duel.flipped.ids[i]).length
-      badge.textContent = same === total && duel.flipped.ids.length === total ? `IDENTICAL TEXT · ${total}/${total} TOKENS` : `TEXT DIVERGED · ${same}/${total} TOKENS MATCH`
+      const to = duel.which === 'fork' ? ' FROM ⑂ YOUR VERSION' : ''
+      badge.textContent = same === total && duel.flipped.ids.length === total
+        ? `IDENTICAL ${to ? 'TO ⑂ YOUR VERSION' : 'TEXT'} · ${total}/${total} TOKENS` : `TEXT DIVERGED${to} · ${same}/${total} TOKENS MATCH`
       where.textContent = duel.recorded && rest && accused
         ? `Recorded round · ${whereLine(v, duel.flipped.words, duel.layers).replace(/\.$/, '')}${v.comparisons ? ` · Found in ${v.comparisons} comparisons.` : ''}` : ''
     }
@@ -908,15 +910,27 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const source = current(), id = source.receipt.model_id
     closeChoices(origin)
     supersede()
-    play.flip = null
-    play.flipping = true // the flipped card waits for this run, not the recorded one
+    // The flipped card waits for this run, not the recorded one, until this call ends, however it ends.
+    const round = play, mine = {}
+    round.flip = null
+    round.flipping = mine
     const status = byId('flip-status'), result = byId('flip-result'), latest = latestJob()
     result.replaceChildren()
     result.className = ''
     renderDuel()
+    try {
+      await flipping(round, source, id, origin, status, result, latest, sized)
+    } finally {
+      if (round.flipping === mine) {
+        round.flipping = false
+        if (play === round) renderDuel()
+      }
+    }
+  }
+  async function flipping(round, source, id, origin, status, result, latest, sized) {
     if (!sized && await absent(modelFor(id))) {
       if (!latest()) return
-      play.flipping = false
+      round.flipping = false
       renderDuel()
       needsClick(status, id, () => flip(origin, true), origin)
       return
@@ -935,18 +949,18 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         return { made, judged: await engine.check(fragment) }
       }))
       if (!latest()) return
-      play.flipping = false
-      play.flip = { ...judged, source, spec: made.tamper_spec, lied: made.story, done: false }
+      round.flipping = false
+      round.flip = { ...judged, source, spec: made.tamper_spec, lied: made.story, done: false }
       record(made.story)
       const waiting = stillWaiting(status, origin)
       status.replaceChildren()
       const title = el('h3', { id: 'flip-title', tabindex: '-1', text: 'Searching the hashes…' })
       result.replaceChildren(title)
       if (waiting) title.focus()
-      search(play.flip)
+      search(round.flip)
     } catch (error) {
       if (!latest()) return
-      play.flipping = false
+      round.flipping = false
       renderDuel()
       const waiting = stillWaiting(status, origin)
       status.textContent = problem(error)
@@ -970,9 +984,13 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       if (result) announce(fillFlip(found, result))
     }
     function beam(i) {
-      if (play?.flip !== found || scene.key !== found) return
-      // Left the lab: the answer is already known, so it is shown whole on the way back.
-      if (!byId('flipped')) { found.done = true; scene = REST; return }
+      if (play?.flip !== found) return
+      // Left the lab (which ends the scene): the answer is already known, so it is shown whole, now or on the way back.
+      if (scene.key !== found || !byId('flipped')) {
+        found.done = true
+        if (byId('flipped')) finish()
+        return
+      }
       if (i === verdict.probes.length) return finish()
       scene = { key: found, written: null, probe: i, replay: false }
       renderDuel()
@@ -1112,18 +1130,31 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     settle(status, [progress.note, ' ', stop], stop, origin)
     announce(progress.note.textContent)
     try {
-      const { fragment } = await task(() => withModel(id, async () => engine.link(flipped ? shown ?? (await engine.lie(source)).story : source)))
+      const { fragment, made, judged } = await task(() => withModel(id, async () => {
+        if (!flipped || shown) return engine.link(flipped ? shown : source)
+        const made = await engine.lie(source), link = await engine.link(made.story)
+        // On the lab, the cards then show the flip this URL carries.
+        const adopt = app.state === 'play' && play && current() === source
+        return { ...link, made, judged: adopt ? await engine.check(link.fragment) : null }
+      }))
       if (!latest()) return
+      if (judged && play && current() === source) {
+        play.flip = { ...judged, source, spec: made.tamper_spec, lied: made.story, done: true }
+        picked = null
+        renderDuel()
+        const result = byId('flip-result')
+        if (result) fillFlip(play.flip, result)
+      }
       const waiting = stillWaiting(status, origin, box)
       for (const b of choices) b.disabled = false
       status.replaceChildren()
-      const title = el('h3', { id: 'link-ready', tabindex: '-1', text: 'Your receipt URL is ready' }), made = linkView(fragment)
-      box.replaceChildren(title, ...made.nodes)
+      const title = el('h3', { id: 'link-ready', tabindex: '-1', text: 'Your receipt URL is ready' }), copier = linkView(fragment)
+      box.replaceChildren(title, ...copier.nodes)
       if (waiting) title.focus()
       announce(title.textContent)
       // The button said "Copy": a browser that allows it gets the URL on its clipboard now.
-      const said = await made.copy(false)
-      if (made.status.isConnected) announce(`${title.textContent}. ${said}`)
+      const said = await copier.copy(false)
+      if (copier.status.isConnected) announce(`${title.textContent}. ${said}`)
     } catch (error) {
       if (!latest()) return
       for (const b of choices) b.disabled = false

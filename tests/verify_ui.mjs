@@ -1189,9 +1189,12 @@ scenarios['the lab explains itself: a plain lede, three steps, and how it works 
     assert.match(await page.locator('main .lede').textContent(), /runs bit-for-bit identically inside your browser tab/)
     assert.deepEqual((await page.locator('main ol.steps li strong').allTextContents()).map(t => t.trim()), ['01 RUN IN YOUR TAB', '02 FLIP 1 WEIGHT BIT', '03 CATCH IT BY HASH'])
     assert.match(await page.locator('#simd-note').innerText(), /aedfe73d.*025d550b/)
-    // The duel is above the fold on a laptop.
-    const top = await page.locator('#duel').evaluate(e => e.getBoundingClientRect().top)
-    assert.ok(top < 800 * 0.75, `the duel starts at ${top}px`)
+    // Both stories of the duel start above the fold on a laptop.
+    for (const card of ['#first', '#flipped']) {
+      await page.locator(`${card} .story`).waitFor()
+      const top = await page.locator(`${card} .story`).evaluate(e => e.getBoundingClientRect().top)
+      assert.ok(top < 800 - 64, `${card} story starts at ${top}px`)
+    }
     const how = page.locator('#how-it-works')
     assert.equal(await how.evaluate(e => !!e.closest('main')), false, 'outside the screen the verifier replaces')
     assert.deepEqual((await how.locator('h3').allTextContents()).map(t => t.replace(/\s+/g, ' ').trim()),
@@ -1271,6 +1274,57 @@ scenarios['stealth duel: a new flip of your own story shows its coordinates and 
   })
 }
 
+scenarios['stealth duel: leaving the lab while a flip runs or is searched never strands the flipped card'] = async () => {
+  // While the flip is still being made.
+  await on({}, async page => {
+    await toPlay(page)
+    await set(page, { linkDelay: 20000 }) // a delay the fake can cancel, as the real worker cancels a job
+    await page.locator('#flip').click()
+    await page.locator('#flipped', { hasText: 're-running' }).waitFor()
+    await toGuessTab(page)
+    await toLabTab(page)
+    await page.locator('#flipped .story .stamp').waitFor() // the recorded flip again
+    assert.equal(await page.locator('#replay').isEnabled(), true)
+  })
+  // While its probes are being played: the answer is known, so it is there on the way back.
+  await on({ motion: 'no-preference' }, async page => {
+    await toPlay(page)
+    await page.locator('#flip').click()
+    await page.locator('.story .beam').first().waitFor()
+    await toGuessTab(page)
+    await toLabTab(page)
+    await page.locator('#flip-result', { hasText: 'Found in 10 comparisons.' }).waitFor({ timeout: 5000 })
+    await page.locator('#flipped .story .stamp').waitFor()
+    assert.equal(await page.locator('#replay').isEnabled(), true)
+  })
+}
+
+scenarios['receipt card: a refused clipboard says how to copy, and Copy link selects the URL'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw new Error('denied') } }, configurable: true }))
+    await button(page, HONEST_RECEIPT).click()
+    await linked(page)
+    await page.locator('#copy-status', { hasText: 'Press Copy link to copy it.' }).waitFor()
+    await button(page, 'Copy link').click()
+    await page.locator('#copy-status', { hasText: 'The URL is selected. Copy it from the box.' }).waitFor()
+    assert.equal(await page.locator('#link').evaluate(e => e.selectionEnd - e.selectionStart), (await page.locator('#link').inputValue()).length)
+  })
+}
+
+scenarios['receipt card: a flipped receipt of the recorded story becomes the flip both cards show'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await button(page, FLIPPED_RECEIPT).click()
+    await linked(page)
+    assert.doesNotMatch(await page.locator('#flipped .coords').textContent(), /recorded round/, 'the URL and the cards show one flip')
+    await page.locator('#flip-result', { hasText: 'Found in 10 comparisons.' }).waitFor()
+    await button(page, FLIPPED_RECEIPT).click()
+    await linked(page)
+    assert.equal((await calls(page, 'lie')).length, 1, 'the second flipped receipt carries the same flip')
+  })
+}
+
 scenarios['stealth duel: a flip of your forked version says it is compared with that version'] = async () => {
   await on({}, async page => {
     await toPlay(page)
@@ -1280,6 +1334,7 @@ scenarios['stealth duel: a flip of your forked version says it is compared with 
     await page.locator('#flip').click()
     await page.locator('#flip-result', { hasText: 'comparisons' }).waitFor()
     assert.match(await page.locator('#flipped .coords').textContent(), /in a copy of ⑂ your version/)
+    assert.match(await page.locator('#duel-badge').textContent(), /^IDENTICAL TO ⑂ YOUR VERSION · \d+\/\d+ TOKENS$/)
     assert.match(await page.locator('#matrix').innerText(), /⑂ your version/)
     assert.equal(await page.locator('#first .stamp').count(), 0)
   })
@@ -1874,7 +1929,8 @@ const only = args.find(a => a.startsWith('--only='))?.slice(7)
 // run only in full (script/test, CI, or without --fast).
 const FULL_ONLY = ['the latest model choice wins', 'cancelling a check does not leave', 'pressing a size button', 'a new story beats a fork', 'location line', 'beam plays',
   'search reads the real probes', 'a late result never pulls', 'leaving while the page looks', 'takes 16 swapped words', 'nothing queues unseen', 'a cached model reloads',
-  'a screen that was still starting', 'the right card is the liar', 'replay streams']
+  'a screen that was still starting', 'the right card is the liar', 'replay streams', 'never strands',
+  'a refused clipboard', 'a flip of your forked version', 'a flipped receipt of the recorded story']
 const queue = Object.entries(scenarios).filter(([name]) => only ? name.includes(only) : !(FAST && FULL_ONLY.some(part => name.includes(part)))), failed = []
 // The timing test needs a quiet machine; everything else runs a few at a time.
 const quiet = queue.filter(([name]) => name.includes('slow phone') || name.includes('beam plays')), busy = queue.filter(entry => !quiet.includes(entry))

@@ -62,12 +62,12 @@
   <div class="explainer-grid">
     <article>
       <h3>01 / Why AI runs normally drift</h3>
-      <p>The same model can write different numbers on different machines. Fused multiply-add (FMA) instructions, the system maths library (libm), the order of a sum, and a sampler built on a modulo (% tot) each move the last bits, and a moved bit can change a word.</p>
-      <p>This engine is freestanding <a href="https://github.com/anomalyco/blood" rel="noreferrer">Blood</a> 0.0.23 compiled to WASM: 63.7 KB gzipped, 0 FMAs, 0 libm, 0 imports, 0 heap allocations per token. CI runs it bit-identically on Linux x86-64, Linux ARM64 (Neoverse-V3), macOS on Apple M1, Chromium, Firefox, WebKit and real Safari 27.2. Real phones are not tested yet.</p>
+      <p>The same model can write different numbers on different machines: fused multiply-add (FMA) instructions, the system maths library (libm) and the order of a sum each move the last bits. A sampler that picks with a remainder (% tot) then turns one moved bit into different words for the rest of the story. This engine fixes the order of every sum, and its sampler scales instead.</p>
+      <p>This engine is freestanding <a href="https://github.com/anomalyco/blood" rel="noreferrer">Blood</a> 0.0.23 compiled to WASM: 63.7 KB gzipped, 0 FMAs, 0 libm, 0 imports, 0 heap allocations per token. CI runs it bit-identically on Linux x86-64, Linux ARM64 (Neoverse-V3), macOS on Apple M1, Chromium, Firefox, WebKit and real Safari 27.2. Real phones are not tested yet. SIMD128 on or off swaps between its two builds (aedfe73d and 025d550b): the speed changes, the final SHA-256 does not.</p>
     </article>
     <article>
       <h3>02 / Catching 1 flipped bit in 10 comparisons</h3>
-      <p>Each token is fingerprinted as a chain, root → L0 → … → L4 → OUT (the logits): every link is the SHA-256 of the link before it and that layer&#39;s output. A flipped bit changes its layer&#39;s link and every link after it.</p>
+      <p>A whole run is one chain. It starts at a root that holds the model, the seed and the prompt. Each token adds L0 → … → L4 → OUT (the output scores): every link is the SHA-256 of the link before it and that layer&#39;s output, and the next token starts from the last one. A flipped bit changes its layer&#39;s link and every link after it, to the end of the story.</p>
       <p>So binary search (the Verde idea) finds the first link that differs: 10 comparisons for the 462 links of the recorded round. Our tests catch 100 of 100 effective flips on the 260K and 15M models. The first word affected can come a few tokens after the flip: the exact token matched 82 of 100 times on 260K and 68 of 100 on 15M.</p>
     </article>
     <article>
