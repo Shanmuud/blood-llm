@@ -6,12 +6,15 @@ A web page that runs a small language model in your own tab. It shows you two st
 
 No server, no account, no analytics. The plan and the frozen contracts are in [`PLAN.md`](PLAN.md).
 
-## The loop
+## The page
 
-1. **Guess.** Two identical stories. Tap the one you think was tampered with.
-2. **Catch.** A search over the recorded numbers halves its way to the first word affected, then to the layer.
-3. **Fork.** Tap any word of the answer, pick another, and a second story grows beside the first.
-4. **Dare.** Send the story honest, or hide one flipped bit in it. Your friend's tab finds out which.
+Three tabs, under a strip that shows what the engine is doing: tokens per second, size, imports, heap allocations per token, FMAs and the build in use. The **SIMD128** switch swaps in the other build, replays your prompt and says whether the final SHA-256 is the same.
+
+1. **X-Ray & Tamper Lab.** Opens on a recorded round, then goes live. Run a prompt and read the SHA-256 of every layer. Tap a word of the answer to see what else the model weighed, and fork the story there. **Inject 1-bit weight flip** changes one bit, re-runs the story and halves its way to the first word affected, then to the layer.
+2. **Blind Guess.** Two identical stories. Tap the one you think was tampered with.
+3. **Verified Evals.** Longer receipts, loaded only when you open them.
+
+**Dare.** From the lab, send a story honest or hide one flipped bit in it. The link does not say which: your friend's tab finds out.
 
 ## Run it
 

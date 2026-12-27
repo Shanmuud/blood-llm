@@ -91,17 +91,22 @@ class Engine {
     if (prompt_ids.length > LIMITS.prompt || n_gen > LIMITS.gen || total > this.#info.ctx || total > this.#slots) fail('too_long')
   }
 
-  /** Yields after every token, prompt included (index counts from the first prompt token). Returns the Run. */
+  /**
+   * Yields after every token, prompt included (index counts from the first prompt token): { index, token, dtMs, allocs },
+   * the engine's time and heap allocations for that token. Returns the Run, with its telemetry: never part of a receipt.
+   * allocsDelta counts answer tokens only: the very first step of a new instance allocates once.
+   */
   *steps(recipe, { force = null, tamper = null } = {}) {
     this.#fits(recipe)
     const { prompt_ids, n_gen, forks = [] } = recipe, x = this.#x, h = this.#h, s = this.#s
     const P = prompt_ids.length, width = (this.#info.layers + 2) * 32, links = new Uint8Array((P + n_gen) * width)
     const declared = new Map(forks), picks = [], gen_ids = []
-    let node = NONE, flipped = false
+    let node = NONE, flipped = false, elapsedMs = 0, allocsDelta = 0
     this.#begin(recipe, 1)
     try {
       for (let i = 0; i < P + n_gen; i++) {
         if (tamper && i === tamper.step) { this.#check(x.bl_poke(h, tamper.at, tamper.flip)); flipped = true }
+        const started = performance.now(), before = x.bl_allocs()
         let token = prompt_ids[i]
         if (i >= P) {
           picks.push(this.#choose(node))
@@ -111,7 +116,10 @@ class Engine {
         node = this.#eval(node, token, 2)
         this.#check(x.bl_chain(h, node, s, width))
         links.set(new Uint8Array(x.memory.buffer, s, width), i * width)
-        yield { index: i, token }
+        const dtMs = performance.now() - started, allocs = Number(x.bl_allocs() - before)
+        elapsedMs += dtMs
+        if (i >= P) allocsDelta += allocs
+        yield { index: i, token, dtMs, allocs }
       }
     } finally {
       if (flipped) {
@@ -121,7 +129,9 @@ class Engine {
       }
     }
     if (this.#poked) fail('engine_error', 'a flipped bit could not be undone')
-    return { picks, gen_ids, links, final: hex(links.subarray(links.length - 32)) }
+    // A coarse browser clock can read 0 for a whole short run: then there is no speed to state.
+    const telemetry = { elapsedMs, tokPerSec: elapsedMs > 0 ? (P + n_gen) * 1000 / elapsedMs : null, allocsDelta }
+    return { picks, gen_ids, links, final: hex(links.subarray(links.length - 32)), telemetry }
   }
 
   /** Draws flips until one changes the numbers and keeps every word. The honest run comes first. */
@@ -337,7 +347,7 @@ function serve(scope) {
       }
     } finally { gen.return() }
   }
-  const tokens = name => ({ index, token }) => emit('token', { job: name, index, text: DEC.decode(engine.pieces([token])[0]) })
+  const tokens = name => ({ index, token, dtMs, allocs }) => emit('token', { job: name, index, text: DEC.decode(engine.pieces([token])[0]), dtMs, allocs })
 
   async function download(model, signal) {
     const from = new URL(model.url).origin === scope.location.origin ? 'site' : 'network'
@@ -371,9 +381,10 @@ function serve(scope) {
     return { error: new EngineError('model_hash') }
   }
 
-  async function load({ key }, signal) {
+  async function load({ key, simd: wanted = 'auto' }, signal) {
     const model = manifest.models.find(m => m.key === key) ?? fail('model_fetch', `unknown model ${key}`)
-    const simd = WebAssembly.validate(SIMD_PROBE), build = manifest.builds.find(b => b.simd === simd && b.abi === manifest.abi)
+    // simd: false forces the scalar build. Nothing can force the SIMD build onto a browser that cannot run it.
+    const simd = wanted !== false && WebAssembly.validate(SIMD_PROBE), build = manifest.builds.find(b => b.simd === simd && b.abi === manifest.abi)
     let wasm = builds.get(build.url)
     if (!wasm) {
       try {
@@ -434,7 +445,8 @@ function serve(scope) {
       // Forking at a position drops the declared forks at or after it, then adds the new one.
       const kept = forks.reduce((all, [at, token]) => [...all.filter(f => f[0] < at), [at, token]], []).filter(f => f[0] < n)
       const recipe = { prompt_ids, n_gen: n, seed: seed >>> 0, temp_centi: Math.min(Math.max(temp_centi | 0, 0), 1000), forks: kept }
-      return makeStory(engine, model, recipe, await drive(engine.steps(recipe), signal, tokens('story')))
+      const run = await drive(engine.steps(recipe), signal, tokens('story'))
+      return { ...makeStory(engine, model, recipe, run), telemetry: run.telemetry }
     },
     async forkChoices({ receipt, position }, signal) {
       sender(receipt.model_id)
@@ -444,7 +456,8 @@ function serve(scope) {
       sender(receipt.model_id)
       const recipe = recipeOf(receipt), rngSeed = crypto.getRandomValues(new Uint32Array(1))[0]
       const made = await drive(engine.lieSteps(recipe, { rngSeed }), signal, tokens('lie'))
-      return { story: makeStory(engine, loaded.model, recipe, made.lie, made.tamper_spec), tamper_spec: made.tamper_spec, draws: made.draws }
+      const story = { ...makeStory(engine, loaded.model, recipe, made.lie, made.tamper_spec), telemetry: made.lie.telemetry }
+      return { story, tamper_spec: made.tamper_spec, draws: made.draws }
     },
     async check({ fragment }, signal) {
       const ctx = { engine, manifest, loadedId: loaded?.model.model_id ?? null, selftestOk: loaded?.selftestOk ?? true, broken, badModel }
@@ -561,7 +574,8 @@ export class EngineClient {
   }
   manifest() { return this.#start() }
   isCached(key) { return this.#call('isCached', { key }) }
-  load(key) { return this.#call('load', { key }) }
+  /** simd: false forces the scalar build; 'auto' and true use SIMD where the browser can run it. Both write the same bits. */
+  load(key, { simd = 'auto' } = {}) { return this.#call('load', { key, simd }) }
   story({ text, seed, temp_centi, n_gen, forks } = {}) { return this.#call('story', { text, seed, temp_centi, n_gen, forks }) }
   forkChoices(story, position) { return this.#call('forkChoices', { receipt: story.receipt, position }) }
   lie(story) { return this.#call('lie', { receipt: story.receipt }) }

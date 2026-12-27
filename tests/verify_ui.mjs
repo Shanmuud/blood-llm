@@ -22,6 +22,8 @@ const LIVE = 'Re-run live in your tab ✓'
 const WHAT_THIS_PROVES = 'Your tab ran the same model with the same words and compared every number. A match means this exact story came from this exact model. It does not mean the story is true, and it does not say who sent it.'
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
 const STORY = DEMO.words.map(w => w.text).join('')
+const LAB = 'X-ray every token. Flip one bit.', GUESS = 'One of these AIs was tampered with. Tap the liar.'
+const LIE_RGB = 'rgb(255, 92, 114)', INK = 'rgb(9, 9, 9)'
 
 const server = await serve()
 const browser = await playwright[BROWSER].launch()
@@ -93,20 +95,30 @@ function link({ kind = 'trace', model_id = 1, honest = true } = {}) {
   return kind === 'fork' ? encodeFork(receipt) : encodeTrace(receipt).fragment
 }
 
-async function playRound(page, { card = 0 } = {}) {
+const tab = (page, name) => page.locator('nav.tabs').getByRole('button', { name, exact: true })
+const toLabTab = page => tab(page, 'X-Ray & Tamper Lab').click()
+const toGuessTab = page => tab(page, 'Blind Guess').click()
+async function toGuess(page) {
+  await headline(page, LAB)
+  await toGuessTab(page)
   await headline(page, 'Tap the liar')
+}
+async function playRound(page, { card = 0 } = {}) {
+  if (!await page.locator('#headline', { hasText: 'Tap the liar' }).count()) await toGuess(page)
   await page.locator(`button.card[data-card="${card}"]`).click()
   await button(page, 'Now make your own').click()
 }
+/** The link made by "Send it honest" or "Hide one lie" is on screen. */
+const linked = page => page.locator('#link-ready').waitFor({ timeout: 15000 })
 
 /** The whole loop on one engine, fake or real. */
 async function wholeLoop(options) {
   let honestUrl, lieUrl, ownText
   await on(options, async page => {
-    await headline(page, 'One of these AIs was tampered with. Tap the liar.')
+    await headline(page, LAB)
     await page.locator('#label', { hasText: LIVE }).waitFor({ timeout: 30000 })
     await playRound(page)
-    await headline(page, 'Make your own')
+    await headline(page, LAB)
     ownText = await storyText(page.locator('.story').first())
     const first = page.locator('.story').first()
     const before = await first.locator('[data-start]').allTextContents()
@@ -119,7 +131,7 @@ async function wholeLoop(options) {
       await word.click()
       await page.locator('button.choice').first().or(page.getByText('No other word fits here.')).waitFor({ timeout: 30000 })
       if (!await page.locator('button.choice').count()) continue
-      assert.ok(await page.locator('button.choice').count() <= 7)
+      assert.ok(await page.locator('button.choice').count() <= 8)
       const choice = page.locator('button.choice').first()
       picked = (await choice.locator('.choice-word').textContent()).trim()
       await choice.click()
@@ -130,14 +142,11 @@ async function wholeLoop(options) {
     assert.ok(after[position].trim().startsWith(picked), `the fork changes the word that was tapped: ${after[position]} / ${picked}`)
     assert.notEqual(after[position], before[position])
     assert.equal(await storyText(page.locator('.story').first()), ownText, 'the honest story stays')
-    await button(page, 'Dare a friend').click()
     await button(page, 'Send it honest').click()
-    await headline(page, 'Your link is ready')
+    await linked(page)
     honestUrl = await page.locator('#link').inputValue()
-    await button(page, 'Back to the story').click()
-    await button(page, 'Dare a friend').click()
     await button(page, 'Hide one lie').click()
-    await headline(page, 'Your link is ready')
+    await page.waitForFunction(url => (document.getElementById('link')?.value ?? url) !== url, honestUrl, { timeout: 30000 })
     lieUrl = await page.locator('#link').inputValue()
   })
   assert.match(honestUrl, /#r=/)
@@ -170,7 +179,7 @@ scenarios['copy is the plan\'s own, character for character'] = async () => {
   const plan = read('PLAN.md')
   const lines = [...TABLE.slice(0, -1).map(([, headline]) => headline.replace('"park"', '"…"')),
     "Caught. The numbers don't match.", "First word affected: 'park', layer 4 of 5.", 'Found in 10 comparisons.', "The numbers don't match",
-    'One of these AIs was tampered with. Tap the liar.', 'Send this to a friend. Can they tell?', 'Re-running 48 words in your tab…', LIVE, WHAT_THIS_PROVES,
+    GUESS, 'Send this to a friend. Can they tell?', 'Re-running 48 words in your tab…', LIVE, WHAT_THIS_PROVES,
     'This story needs a 19 MB model', 'This model only takes plain English letters, numbers and punctuation.', 'This story is hard to fake. Try another one.']
   assert.deepEqual(lines.filter(line => !plan.includes(line)), [], 'not in PLAN.md')
   assert.doesNotMatch(read('web/js/app.js') + read('web/index.html'), /[\u2018\u2019\u201c\u201d]/, 'curly quotes; the plan writes straight ones')
@@ -188,9 +197,9 @@ scenarios['the fake client has exactly the methods of EngineClient'] = async () 
   }
 }
 
-scenarios['first screen: the question, two identical cards, nothing else to press'] = async () => {
+scenarios['the blind guess: the question, two identical cards, nothing else to press but the tabs'] = async () => {
   await on({ fake: { loadNeverResolves: true } }, async page => {
-    await headline(page, 'One of these AIs was tampered with. Tap the liar.')
+    await toGuess(page)
     assert.equal(await page.locator('#label').textContent(), 'Recorded round')
     const cards = page.locator('button.card')
     await cards.first().waitFor()
@@ -199,28 +208,31 @@ scenarios['first screen: the question, two identical cards, nothing else to pres
     assert.equal(await storyText(cards.nth(0).locator('.story')), STORY.trim())
     assert.match(await cards.nth(0).locator('.story').textContent(), /^Once/, 'no stray space before the first word')
     const inView = await page.evaluate(() => [...document.querySelectorAll('a[href], button, input, textarea, select, summary')]
-      .filter(e => e.getClientRects().length && e.getBoundingClientRect().top < innerHeight).map(e => e.className))
+      .filter(e => e.getClientRects().length && e.getBoundingClientRect().top < innerHeight && !e.closest('header, .strip, nav')).map(e => e.className))
     assert.deepEqual(inView, ['card', 'card'])
     const bottom = await cards.nth(1).evaluate(e => e.getBoundingClientRect().bottom)
     assert.ok(bottom <= 667, `second card ends at ${bottom}px, below a 667px screen`)
   })
   // Linux runners may fall back to a much wider serif than Georgia.
   await on({ fake: { loadNeverResolves: true }, serif: 'Verdana, "DejaVu Sans", sans-serif' }, async page => {
+    await toGuess(page)
     const bottom = await page.locator('button.card').nth(1).evaluate(e => e.getBoundingClientRect().bottom)
     assert.ok(bottom <= 667, `with a wide font the second card ends at ${bottom}px`)
   })
   await on({ width: 1280, height: 800, fake: { loadNeverResolves: true } }, async page => {
+    await toGuess(page)
     const [a, b] = await Promise.all([0, 1].map(i => page.locator(`button.card[data-card="${i}"]`).boundingBox()))
     assert.equal(Math.round(a.y), Math.round(b.y), 'side by side above 720px')
   })
 }
 
-scenarios['live takeover changes only the label'] = async () => {
-  await on({ fake: { loadDelay: 250 } }, async page => {
-    await page.locator('button.card').first().waitFor()
+scenarios['live takeover changes only the label on the blind guess'] = async () => {
+  await on({ fake: { loadDelay: 400 } }, async page => {
+    await toGuess(page)
+    assert.equal(await page.locator('#label').textContent(), 'Recorded round')
     const before = await main(page)
     await page.locator('#label', { hasText: LIVE }).waitFor()
-    assert.equal(await main(page), before.replace('Recorded round', LIVE))
+    assert.equal(await main(page), before)
     assert.deepEqual(await calls(page, 'load'), ['stories260K'])
     assert.equal((await calls(page, 'story'))[0].seed, DEMO.recipe.seed)
   })
@@ -229,23 +241,27 @@ scenarios['live takeover changes only the label'] = async () => {
 for (const [name, fake] of [['the engine never loads', { loadNeverResolves: true }], ['the engine fails to load', { loadError: 'wasm_failed' }], ['the live hash differs', { hashMismatch: true }], ['the self-test fails', { selftestOk: false }]]) {
   scenarios[`when ${name}: the round still finishes, stays recorded, live features are off`] = async () => {
     await on({ fake }, async page => {
-      await headline(page, 'Tap the liar')
+      await toGuess(page)
       if (!fake.loadNeverResolves) await page.locator('#live-note:not([hidden])').waitFor()
       assert.equal(await page.locator('#label').textContent(), 'Recorded round')
-      assert.doesNotMatch((await main(page)).replace('One of these AIs was tampered with. Tap the liar.', ''), ACCUSING)
+      assert.doesNotMatch((await main(page)).replace(GUESS, ''), ACCUSING)
       await playRound(page)
-      await headline(page, 'Make your own')
+      await headline(page, LAB)
+      // The recorded story and its hashes can still be read; nothing that needs the model can be pressed.
       if (!fake.loadNeverResolves) await page.getByText(`This browser can't run the live parts`).waitFor()
       else await page.getByText('Starting the model').waitFor()
-      assert.equal(await page.locator('button.word, button.choice, #own-text, .models button').count(), 0)
-      assert.doesNotMatch(await main(page), ACCUSING)
+      assert.equal(await page.locator('main :is(#own-text, #flip, .models button, .presets button, .pair button, button[type="submit"]):enabled').count(), 0)
+      await page.locator('.story button.word', { hasText: 'park' }).click()
+      assert.equal(await page.locator('button.choice, #choices').count(), 0)
+      assert.match(await page.locator('#matrix').innerText(), /park/)
+      assert.doesNotMatch((await main(page)).replace('Hide one lie', ''), ACCUSING)
     })
   }
 }
 
 scenarios['keyboard only: guess, catch, fork, dare'] = async () => {
   await on({}, async page => {
-    await headline(page, 'Tap the liar')
+    await headline(page, LAB)
     await page.locator('#label', { hasText: LIVE }).waitFor()
     const tabTo = async locator => {
       for (let i = 0; i < 90; i++) {
@@ -254,6 +270,9 @@ scenarios['keyboard only: guess, catch, fork, dare'] = async () => {
       }
       assert.fail('not reachable with the Tab key')
     }
+    await tabTo(tab(page, 'Blind Guess'))
+    await page.keyboard.press('Enter')
+    await headline(page, 'Tap the liar')
     await tabTo(page.locator('button.card[data-card="1"]'))
     await page.keyboard.press('Enter')
     await headline(page, 'Same words. Different AI.')
@@ -267,7 +286,7 @@ scenarios['keyboard only: guess, catch, fork, dare'] = async () => {
 
     await tabTo(button(page, 'Now make your own'))
     await page.keyboard.press('Enter')
-    await headline(page, 'Make your own')
+    await headline(page, LAB)
     assert.equal(await focused(page), 'headline')
     const promptWords = DEMO.words.slice(0, DEMO.prompt_words).map(w => w.text.trim()).filter(Boolean)
     const tappable = await page.locator('.story button.word').allTextContents()
@@ -279,6 +298,8 @@ scenarios['keyboard only: guess, catch, fork, dare'] = async () => {
     await page.keyboard.press('Enter')
     await page.locator('button.choice').first().waitFor()
     assert.equal(await page.locator('button.choice').count(), 7)
+    assert.equal(await page.locator('button.choice progress').count(), 7, 'a bar for every word')
+    assert.equal(await page.locator('button.choice progress').first().getAttribute('value'), '0.41')
     assert.match(await page.locator('button.choice').first().textContent(), /zoo.*41%/)
     assert.match(await page.locator('button.choice').last().textContent(), /<1%/)
     await tabTo(button(page, 'Close'))
@@ -300,21 +321,20 @@ scenarios['keyboard only: guess, catch, fork, dare'] = async () => {
     assert.match(await page.locator('#fork').innerText(), /New words/)
     assert.deepEqual((await calls(page, 'story')).at(-1).forks, [[DEMO.words.find(w => w.text === ' park').start - DEMO.recipe.prompt_ids.length, 500]])
 
-    await tabTo(button(page, 'Dare a friend'))
-    await page.keyboard.press('Enter')
-    await headline(page, 'Send this to a friend. Can they tell?')
+    assert.match(await main(page), /Send this to a friend\. Can they tell\?/)
     const [a, b] = await Promise.all(['Send it honest', 'Hide one lie'].map(n => button(page, n).boundingBox()))
     assert.deepEqual([Math.round(a.width), Math.round(a.height)], [Math.round(b.width), Math.round(b.height)], 'two equal buttons')
     await tabTo(button(page, 'Send it honest'))
     await page.keyboard.press('Enter')
-    await headline(page, 'Your link is ready')
-    assert.equal(await focused(page), 'headline')
+    await linked(page)
+    assert.equal(await focused(page), 'link-ready')
   })
 }
 
 scenarios['touch: tap through a round and a fork'] = async () => {
   await on({ touch: true }, async page => {
-    await headline(page, 'Tap the liar')
+    await headline(page, LAB)
+    await tab(page, 'Blind Guess').tap()
     await page.locator('button.card[data-card="0"]').tap()
     await button(page, 'Now make your own').tap()
     await page.locator('.story button.word', { hasText: 'park' }).tap()
@@ -325,10 +345,12 @@ scenarios['touch: tap through a round and a fork'] = async () => {
 
 scenarios['the right card is the liar, whichever side it lands on'] = async () => {
   for (const side of [0, 1]) await on({ side, fake: { loadNeverResolves: true } }, async page => {
+    await toGuess(page)
     await page.locator(`button.card[data-card="${side}"]`).click()
     await page.locator('#result').getByText('You tapped the tampered one.').waitFor()
   })
   await on({ side: 0, fake: { loadNeverResolves: true } }, async page => {
+    await toGuess(page)
     await page.locator('button.card[data-card="1"]').click()
     await page.locator('#result').getByText('You tapped the honest one.').waitFor()
   })
@@ -336,6 +358,7 @@ scenarios['the right card is the liar, whichever side it lands on'] = async () =
 
 scenarios['the beam plays the real probes, and not at all with reduced motion'] = async () => {
   await on({ motion: 'no-preference' }, async page => {
+    await toGuess(page)
     await page.locator('button.card').first().click()
     const started = Date.now()
     await page.locator('.story .beam').first().waitFor()
@@ -344,6 +367,7 @@ scenarios['the beam plays the real probes, and not at all with reduced motion'] 
     assert.ok(Date.now() - started >= DEMO.verdict.probes.length * 250 - 300, 'about 250 ms per probe')
   })
   await on({}, async page => {
+    await toGuess(page)
     await page.locator('button.card').first().click()
     assert.equal(await page.locator('.story mark').count(), 1, 'at once')
     assert.equal(await page.locator('.beam').count(), 0)
@@ -356,9 +380,8 @@ scenarios['dare: the preview and share text never say which one it is'] = async 
     await playRound(page)
     const previews = []
     for (const choice of ['Send it honest', 'Hide one lie']) {
-      await button(page, 'Dare a friend').click()
       await button(page, choice).click()
-      await headline(page, 'Your link is ready')
+      await linked(page)
       const url = await page.locator('#link').inputValue()
       assert.ok(url.startsWith(server.url + '#r='), url)
       await button(page, 'Copy link').click()
@@ -366,8 +389,8 @@ scenarios['dare: the preview and share text never say which one it is'] = async 
       assert.equal(await page.evaluate(() => globalThis.__copied), url)
       const shared = await page.evaluate(() => globalThis.__shared)
       assert.equal(shared.url, url)
-      previews.push({ preview: (await main(page)).replace(url, ''), share: { ...shared, url: '' }, url })
-      await button(page, 'Back to the story').click()
+      await page.locator('#copy-status', { hasText: 'Link copied.' }).waitFor()
+      previews.push({ preview: (await page.locator('#dare').innerText()).replace(url, ''), share: { ...shared, url: '' }, url })
     }
     assert.equal(previews[1].preview, previews[0].preview)
     assert.deepEqual(previews[1].share, previews[0].share)
@@ -393,7 +416,7 @@ scenarios['landing: trace links ask first, short links offer to check, damaged l
     await button(page, 'Dare someone back').click()
     await headline(page, 'Send this to a friend. Can they tell?')
     await button(page, 'Send it honest').click()
-    await headline(page, 'Your link is ready')
+    await linked(page)
   })
   await on({ hash: link({ honest: false }) }, async page => {
     await headline(page, 'Is this AI honest?')
@@ -410,11 +433,11 @@ scenarios['landing: trace links ask first, short links offer to check, damaged l
   })
   await on({ hash: link().slice(0, -5) }, async page => { await headline(page, 'This link is damaged. Ask for it again.') })
   await on({}, async page => {
-    await headline(page, 'Tap the liar')
+    await headline(page, LAB)
     await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
     await headline(page, 'A friend shared this story')
   })
-  await on({ hash: '#about' }, async page => { await headline(page, 'Tap the liar') })
+  await on({ hash: '#about' }, async page => { await headline(page, LAB) })
 }
 
 scenarios['checking shows real progress and can be cancelled'] = async () => {
@@ -468,9 +491,8 @@ for (const [method, code, message] of [['story', 'bad_text', 'This model only ta
       await page.evaluate(([m, c]) => { globalThis.__fake.errors = { [m]: c } }, [method, code])
       if (method === 'story') {
         await page.locator('#own-text').fill('café')
-        await button(page, 'Start').click()
+        await button(page, 'Run').click()
       } else {
-        await button(page, 'Dare a friend').click()
         await button(page, 'Hide one lie').click()
       }
       await page.locator('main p').filter({ hasText: message }).waitFor()
@@ -489,7 +511,7 @@ scenarios['text from the visitor or from a link never becomes markup'] = async (
     await page.locator('#label', { hasText: LIVE }).waitFor()
     await playRound(page)
     await page.locator('#own-text').fill(payload)
-    await button(page, 'Start').click()
+    await button(page, 'Run').click()
     await page.locator('.story', { hasText: '<img' }).waitFor()
     await check(page)
   })
@@ -512,8 +534,8 @@ const inView = async locator => {
 }
 async function toPlay(page) {
   await page.locator('#label', { hasText: LIVE }).waitFor()
-  await playRound(page)
-  await page.locator('.models button').first().waitFor()
+  await page.locator('.models button:enabled').first().waitFor()
+  await page.locator('.story button.word').first().waitFor()
 }
 
 scenarios['cancelling a big download goes back to the button that states the size'] = async () => {
@@ -577,7 +599,6 @@ scenarios['focus is never dropped while a fork or a link is made or cancelled'] 
     assert.equal(await park.getAttribute('aria-expanded'), 'false')
 
     await set(page, { errors: {}, linkDelay: 5000 })
-    await button(page, 'Dare a friend').click()
     await button(page, 'Send it honest').click()
     assert.equal(await active(page), 'Cancel')
     await page.keyboard.press('Enter')
@@ -619,7 +640,7 @@ scenarios['dare without a story or an engine still has a way out'] = async () =>
 scenarios['cancelling a check does not leave the takeover stuck'] = async () => {
   // The takeover must still be loading when Cancel is pressed, on a slow runner too.
   await on({ fake: { loadDelay: 2000 } }, async page => {
-    await headline(page, 'Tap the liar')
+    await headline(page, LAB)
     await page.waitForFunction(() => globalThis.__calls.some(c => c[0] === 'load'))
     await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
     await button(page, 'Check it').click()
@@ -639,7 +660,6 @@ scenarios['no stale download note, and the link box shows whole lines'] = async 
   })
   await on({}, async page => {
     await toPlay(page)
-    await button(page, 'Dare a friend').click()
     await button(page, 'Send it honest').click()
     const box = await page.locator('#link').evaluate(e => {
       const s = getComputedStyle(e)
@@ -655,7 +675,7 @@ scenarios['cancelling from the model row clears every status line'] = async () =
     await toPlay(page)
     await set(page, { storyDelay: 5000 })
     await page.locator('#own-text').fill('Tom had a dog')
-    await button(page, 'Start').click()
+    await button(page, 'Run').click()
     await page.locator('#own-status button').waitFor()
     await page.locator('.models button').nth(0).click()
     assert.equal(await page.locator('#own-status').textContent(), '')
@@ -671,22 +691,29 @@ scenarios['leaving a screen cancels the job it started'] = async () => {
     await set(page, { loadDelay: 20000 })
     await page.locator('.models button').nth(2).click()
     await page.locator('#model-status button').waitFor()
-    await button(page, 'Dare a friend').click()
+    await toGuessTab(page)
     assert.ok(await cancels(page) >= 1, 'the download was left running')
     // The delay stays long: the old model is still there, so nothing may be loaded again.
     const loads = (await calls(page, 'load')).length
+    await toLabTab(page)
     await button(page, 'Send it honest').click()
-    await headline(page, 'Your link is ready')
+    await linked(page)
     assert.equal((await calls(page, 'load')).length, loads, 'a cancelled switch must not forget the model in use')
     await set(page, { loadDelay: 0 })
 
-    await button(page, 'Back to the story').click()
-    await button(page, 'Dare a friend').click()
     await set(page, { linkDelay: 20000 })
     await button(page, 'Send it honest').click()
-    const before = await cancels(page)
-    await button(page, 'Back to the story').click()
+    let before = await cancels(page)
+    await toGuessTab(page)
     assert.ok(await cancels(page) > before, 'the link job was left running')
+
+    // The evals tab is another screen too.
+    await toLabTab(page)
+    await button(page, 'Send it honest').click()
+    before = await cancels(page)
+    await tab(page, 'Verified Evals').click()
+    assert.ok(await cancels(page) > before, 'left running behind the evals tab')
+    await toLabTab(page)
 
     await set(page, { loadDelay: 20000 })
     await page.locator('.models button').nth(1).click()
@@ -757,14 +784,15 @@ scenarios['an uncached model is never fetched again without a click that states 
     await park(page).click()
     await page.locator('#choices').getByText('This story needs a 19 MB model').waitFor()
     await page.locator('#own-text').fill('Tom had a dog')
-    await button(page, 'Start').click()
+    await button(page, 'Run').click()
     await page.locator('#own-status').getByText('This story needs a 19 MB model').waitFor()
-    await button(page, 'Dare a friend').click()
+    await page.locator('#flip').click()
+    await page.locator('#flip-status').getByText('This story needs a 19 MB model').waitFor()
     await button(page, 'Send it honest').click()
     await page.locator('#dare-status').getByText('This story needs a 19 MB model').waitFor()
     assert.equal(await loadsOf(page, 'stories15M-q4_0'), before, 'downloaded without the size click')
     await page.locator('#dare-status').getByRole('button', { name: 'Download 19 MB' }).click()
-    await headline(page, 'Your link is ready')
+    await linked(page)
     assert.equal(await loadsOf(page, 'stories15M-q4_0'), before + 1)
   })
 }
@@ -816,11 +844,9 @@ scenarios['a story takes 16 swapped words at most, so its link always opens'] = 
     await button(page, 'Close').click()
     await swap(mine.nth(15)) // the last swapped word can still be swapped again
     assert.equal((await lastForks()).length, 16)
-    await button(page, 'Dare a friend').click()
     await button(page, 'Send it honest').click()
-    await headline(page, 'Your link is ready')
+    await linked(page)
     assert.equal(decodeFragment(new URL(await page.locator('#link').inputValue()).hash).forks.length, 16)
-    await button(page, 'Back to the story').click()
     await swap(mine.nth(2)) // and an earlier one, which drops the swaps after it
     assert.equal((await lastForks()).length, 3)
   })
@@ -831,9 +857,9 @@ scenarios['leaving while the page looks for a saved model does not leave words b
     await backToA15MStory(page)
     await set(page, { cacheDelay: 600 })
     await page.locator('#own-text').fill('Tom had a dog')
-    await button(page, 'Start').click()
-    await button(page, 'Dare a friend').click()
-    await button(page, 'Back to the story').click()
+    await button(page, 'Run').click()
+    await toGuessTab(page)
+    await toLabTab(page)
     await page.waitForTimeout(800)
     await page.locator('.story button.word', { hasText: 'park' }).click()
     await page.locator('#choices').getByText('This story needs a 19 MB model').waitFor()
@@ -846,7 +872,7 @@ scenarios['a recorded round that did not load can be tried again'] = async () =>
     await page.locator('main p', { hasText: "The recorded round didn't load." }).waitFor()
     round.down = false
     await button(page, 'Try again').click()
-    await headline(page, 'Tap the liar')
+    await headline(page, LAB)
     await page.locator('#label', { hasText: LIVE }).waitFor()
   })
   round.down = true
@@ -865,7 +891,7 @@ scenarios['a recorded round that did not load can be tried again'] = async () =>
 
 scenarios['a screen without live parts still has a way back'] = async () => {
   await on({ fake: { loadError: 'model_fetch' } }, async page => {
-    await headline(page, 'Tap the liar')
+    await toGuess(page)
     await page.locator('#live-note:not([hidden])').waitFor()
     await playRound(page)
     await button(page, 'Back to the start').click()
@@ -945,7 +971,7 @@ scenarios['a late result never pulls the visitor out of what they went on to do'
     await page.locator('#fork').waitFor()
     assert.deepEqual(await caret(), [true, 0])
     // A new story that finishes while they type the one after it.
-    await button(page, 'Start').click()
+    await button(page, 'Run').click()
     await typeAhead()
     await release(page)
     await page.locator('#fork').waitFor({ state: 'detached' })
@@ -961,16 +987,15 @@ scenarios['a late result never pulls the visitor out of what they went on to do'
     await page.locator('#fork').waitFor()
     assert.ok(await model.evaluate(e => e === document.activeElement), 'still on the model button')
   })
-  // A whole new screen does not pull them up from the credits below it. It is announced instead.
+  // A result does not pull them up from the credits below it. It is announced instead.
   await on({}, async page => {
     await toPlay(page)
-    await button(page, 'Dare a friend').click()
     await set(page, { hold: 'link' })
     await button(page, 'Send it honest').click()
     const credit = page.locator('footer a').first()
     await credit.focus()
     await release(page)
-    await headline(page, 'Your link is ready')
+    await linked(page)
     assert.ok(await credit.evaluate(e => e === document.activeElement), 'still on the credit')
     assert.equal(await announced(page), 'Your link is ready')
   })
@@ -991,12 +1016,10 @@ scenarios['pressing a size button keeps focus on the job it starts'] = async () 
     '#choices': async page => page.locator('.story button.word').first().click(),
     '#own-status': async page => {
       await page.locator('#own-text').fill('Tom had a dog')
-      await button(page, 'Start').click()
+      await button(page, 'Run').click()
     },
-    '#dare-status': async page => {
-      await button(page, 'Dare a friend').click()
-      await button(page, 'Send it honest').click()
-    },
+    '#dare-status': async page => button(page, 'Send it honest').click(),
+    '#flip-status': async page => page.locator('#flip').click(),
   }
   for (const [line, ask] of Object.entries(offers)) {
     await on({}, async page => {
@@ -1016,14 +1039,14 @@ scenarios['pressing a size button keeps focus on the job it starts'] = async () 
 }
 
 scenarios['a link that becomes ready leaves a visitor on the way back they moved to'] = async () => {
-  await on({}, async page => {
-    await toPlay(page)
-    await button(page, 'Dare a friend').click()
+  await on({ hash: link() }, async page => {
+    await button(page, 'Honest').click()
+    await button(page, 'Dare someone back').click()
     await set(page, { hold: 'link' })
     await button(page, 'Send it honest').click()
     await button(page, 'Back to the story').focus()
     await release(page)
-    await headline(page, 'Your link is ready')
+    await linked(page)
     assert.equal(await active(page), 'Back to the story')
     assert.equal(await announced(page), 'Your link is ready')
   })
@@ -1042,7 +1065,7 @@ scenarios['a visitor on "Back to the start" keeps it when a later screen arrives
     await button(page, 'Send it honest').click()
     await button(page, 'Back to the start').focus()
     await release(page)
-    await headline(page, 'Your link is ready')
+    await linked(page)
     assert.equal(await active(page), 'Back to the start')
     await page.keyboard.press('Enter') // and it still does what it says
     await headline(page, 'Tap the liar')
@@ -1086,13 +1109,238 @@ scenarios['a recorded round that arrives late leaves a link opened meanwhile alo
 scenarios['a disabled button looks disabled'] = async () => {
   await on({ fake: { linkDelay: 5000 } }, async page => {
     await toPlay(page)
-    await button(page, 'Dare a friend').click()
     await button(page, 'Send it honest').click()
     const other = button(page, 'Hide one lie')
     await other.hover({ force: true })
     const style = await other.evaluate(e => { const s = getComputedStyle(e); return [e.disabled, s.cursor, s.borderTopStyle] })
     assert.deepEqual(style, [true, 'default', 'dashed'])
     assert.deepEqual(await page.evaluate(inspect), [])
+  })
+}
+
+// ---- the X-Ray & Tamper Lab -----------------------------------------------------------------------------------
+const hex8 = (b64, step, k, layers) => Buffer.from(b64, 'base64url').subarray((step * (layers + 1) + k) * 4).subarray(0, 4).toString('hex')
+const cells = page => page.locator('#matrix .cell dd').allTextContents()
+
+scenarios['the lab opens alive on the recorded round, before any engine work'] = async () => {
+  await on({ fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    assert.equal(await storyText(page.locator('main .story').first()), STORY.trim())
+    assert.deepEqual(await page.locator('#matrix .cell dt').allTextContents(), ['L0', 'L1', 'L2', 'L3', 'L4', 'OUT'])
+    const last = DEMO.recipe.prompt_ids.length + DEMO.recipe.n_gen - 1
+    assert.deepEqual(await cells(page), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.honest.links, last, k, 5)), 'real hashes from the recording')
+    assert.equal(await page.locator('#matrix .final').textContent(), DEMO.honest.final)
+    // Green means a verified receipt (ui-design.md). A hash on its own proves nothing, so it is written in ink.
+    const green = await page.evaluate(() => [...document.querySelectorAll('body *')].filter(el => getComputedStyle(el).color === 'rgb(52, 211, 153)').map(el => el.textContent.slice(0, 20)))
+    assert.deepEqual(green, [], 'green outside a verdict')
+    const park = DEMO.words.find(w => w.text === ' park')
+    await page.locator('.story button.word', { hasText: 'park' }).click()
+    assert.deepEqual(await cells(page), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.honest.links, park.start, k, 5)), 'the tapped word')
+    assert.equal(await page.locator('#label').textContent(), 'Recorded round')
+    assert.equal(await page.locator('#own-text').isDisabled(), true)
+    assert.equal(await page.locator('#simd').isDisabled(), true)
+  })
+}
+
+scenarios['the telemetry strip states only what is true of the committed engine'] = async () => {
+  const manifest = JSON.parse(read('web/wasm/manifest.json'))
+  const size = id => zlib.gzipSync(fs.readFileSync('web/wasm/' + manifest.builds.find(b => b.engine_id === id).file), { level: 9 }).length / 1000
+  for (const build of manifest.builds) assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(fs.readFileSync('web/wasm/' + build.file))).length, 0)
+  await on({}, async page => {
+    await toPlay(page)
+    const strip = () => page.locator('.strip').innerText()
+    for (const fact of ['BLOOD v0.0.23 WASM', '0 imports', '0 FMAs', 'aedfe73d']) assert.ok((await strip()).includes(fact), `missing: ${fact}`)
+    const stated = async () => Number((await page.locator('#t-size').textContent()).match(/([\d.]+) KB gz/)[1])
+    assert.ok(Math.abs(await stated() - size('aedfe73d')) < 0.15, `${await stated()} KB stated, ${size('aedfe73d')} measured`)
+    await page.locator('#t-toks', { hasText: '2,000 tok/s' }).waitFor()
+    assert.equal(await page.locator('#t-ms').textContent(), '0.50 ms/tok')
+    assert.equal(await page.locator('#t-allocs').textContent(), '0 heap allocs/tok')
+    assert.ok(await page.locator('#spark').evaluate(c => c.getContext('2d').getImageData(0, 0, c.width, c.height).data.some(v => v)), 'the sparkline is drawn')
+    await page.locator('#simd').click()
+    await page.locator('#t-engine', { hasText: '025d550b' }).waitFor()
+    assert.ok(Math.abs(await stated() - size('025d550b')) < 0.15)
+  })
+  // The number shown is the one measured, not a slogan.
+  await on({ fake: { allocs: 144 } }, async page => {
+    await toPlay(page)
+    await page.locator('#t-allocs', { hasText: '2 heap allocs/tok' }).waitFor()
+  })
+}
+
+scenarios['a clock too coarse to time a run shows a dash, not the last figure'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('#t-toks', { hasText: '2,000 tok/s' }).waitFor()
+    await page.evaluate(() => { globalThis.__fake.coarseClock = true })
+    await page.locator('#own-text').fill('The cat')
+    await page.locator('#own-text').press('Enter')
+    await page.locator('#t-toks', { hasText: '— tok/s' }).waitFor({ timeout: 5000 })
+    assert.equal(await page.locator('#t-ms').textContent(), '— ms/tok')
+  })
+}
+
+scenarios['the SIMD switch reloads the other build, replays the prompt and compares the final hash'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const final = await page.locator('#matrix .final').textContent()
+    const simd = page.locator('#simd')
+    assert.equal(await simd.textContent(), 'SIMD128: ON')
+    await simd.click()
+    await page.locator('#simd-status', { hasText: 'Same final SHA-256 on both builds' }).waitFor()
+    assert.equal(await simd.textContent(), 'SIMD128: OFF')
+    assert.equal(await page.locator('#t-engine').textContent(), '025d550b')
+    assert.equal(await page.locator('#matrix .final').textContent(), final, 'bit-identical')
+    await page.locator('#t-toks', { hasText: '500 tok/s' }).waitFor()
+    assert.deepEqual((await calls(page, 'simd')).slice(-1), [false])
+    const [first, again] = [(await calls(page, 'story'))[0], (await calls(page, 'story')).at(-1)]
+    assert.deepEqual(again, first, 'the same prompt and recipe')
+    await simd.click()
+    await page.locator('#t-engine', { hasText: 'aedfe73d' }).waitFor()
+    assert.equal(await simd.textContent(), 'SIMD128: ON')
+  })
+  // Other numbers are reported as other numbers: nobody is accused.
+  await on({ fake: { scalarDiffers: true } }, async page => {
+    await toPlay(page)
+    await page.locator('#simd').click()
+    await page.locator('#simd-status', { hasText: 'The two builds wrote different numbers here.' }).waitFor()
+    assert.doesNotMatch(await page.locator('.strip').innerText(), ACCUSING)
+  })
+  // A browser without SIMD has no switch to offer.
+  await on({ fake: { noSimd: true } }, async page => {
+    await toPlay(page)
+    assert.equal(await page.locator('#simd').textContent(), 'SIMD128: OFF')
+    assert.equal(await page.locator('#simd').isDisabled(), true)
+  })
+  // Switching loads the model again, so one that is not saved needs the click that states its size.
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('.models button').nth(1).click()
+    await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
+    const loads = (await calls(page, 'load')).length
+    await page.locator('#simd').click()
+    await page.locator('#simd-status').getByRole('button', { name: 'Download 19 MB' }).waitFor()
+    assert.equal((await calls(page, 'load')).length, loads)
+  })
+}
+
+scenarios['presets, seed, temperature, and words that stream in as they are written'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    const presets = page.locator('.presets button')
+    assert.equal(await presets.count(), 3)
+    await presets.nth(1).click()
+    await page.waitForFunction(() => globalThis.__calls.filter(c => c[0] === 'story').length === 2)
+    assert.equal((await calls(page, 'story')).at(-1).text, await page.locator('#own-text').inputValue())
+    await page.locator('#seed').fill('5')
+    await page.locator('#temp').fill('0.5')
+    await set(page, { hold: 'streaming' })
+    await button(page, 'Run').click()
+    await page.locator('#stream', { hasText: 'park' }).waitFor()
+    await release(page)
+    await page.locator('#stream', { hasText: 'park' }).waitFor({ state: 'hidden' })
+    const asked = (await calls(page, 'story')).at(-1)
+    assert.deepEqual([asked.seed, asked.temp_centi], [5, 50])
+    assert.equal(await page.locator('#seed').inputValue(), '5', 'kept for the next run')
+  })
+}
+
+scenarios['the model switch shows what is saved in this browser'] = async () => {
+  await on({ fake: { cached: ['stories260K', 'smollm2-135m-q4_0'] } }, async page => {
+    await toPlay(page)
+    await page.locator('.models button[data-cached]').nth(1).waitFor()
+    assert.deepEqual(await page.locator('.models button').evaluateAll(all => all.map(b => b.hasAttribute('data-cached'))), [true, false, true])
+    assert.deepEqual(await calls(page, 'load'), ['stories260K'], 'looking is not loading')
+  })
+}
+
+scenarios['fault lab: one press flips a bit, finds it, and stamps the word and the layer'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('#flip').click()
+    await page.locator('#flip-result', { hasText: 'Found in 10 comparisons.' }).waitFor()
+    const result = await page.locator('#flip-result').innerText()
+    for (const line of ['Same words. Different AI.', "First word affected: 'park', layer 4 of 5.", 'tensor 38', 'byte 937961', 'XOR mask 0x40', 'layer 4 of 5']) assert.ok(result.includes(line), `missing: ${line} in ${result}`)
+    assert.equal((await page.locator('.story .word.stamp').textContent()).trim(), 'park')
+    assert.deepEqual(await page.locator('#matrix .cell.stamp dt').allTextContents(), ['L3'])
+    assert.match(await announced(page), /Same words\. Different AI\./)
+    assert.equal(await focused(page), 'flip-title')
+    assert.equal(await page.locator('#flip-result').evaluate(e => e.classList.contains('lie')), true)
+    for (const method of ['lie', 'link', 'check']) assert.equal((await calls(page, method)).length, 1, method)
+    // A new story starts clean.
+    await button(page, 'Run').click()
+    await page.locator('#flip-result *').first().waitFor({ state: 'detached' })
+    assert.equal(await page.locator('.stamp:not(.badge)').count(), 0)
+  })
+}
+
+scenarios['fault lab: the search reads the real probes over the words before the stamp'] = async () => {
+  await on({ motion: 'no-preference' }, async page => {
+    await toPlay(page)
+    await page.locator('#flip').click()
+    await page.locator('.story .beam').first().waitFor()
+    assert.equal(await page.locator('.story .word.stamp').count(), 0, 'stamped after the beam')
+    const started = Date.now()
+    await page.locator('.story .word.stamp').waitFor()
+    assert.ok(Date.now() - started >= DEMO.verdict.probes.length * 250 - 600)
+    assert.equal(await page.locator('.beam, .dimmed').count(), 0)
+    assert.match(await page.locator('.stamp:not(.badge)').first().evaluate(e => getComputedStyle(e, '::after').filter), /bs-stamp-ink/, 'the ink edge')
+  })
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('#flip').click()
+    await page.locator('.story .word.stamp').waitFor()
+    assert.equal(await page.locator('.stamp:not(.badge)').first().evaluate(e => getComputedStyle(e, '::after').filter), 'none', 'still with reduced motion')
+  })
+}
+
+scenarios['fault lab: without tamper_detected nothing is stamped, coloured or accused'] = async () => {
+  for (const [verdict, headline] of [[V('incompatible_engine_version', 'selftest'), `This browser does the maths differently, so it can't judge.`], [V('something_new', 'whatever', { step: 25, layer: 3 }), NEUTRAL]]) {
+    await on({ fake: { verdict } }, async page => {
+      await toPlay(page)
+      await page.locator('#flip').click()
+      await page.locator('#flip-result', { hasText: headline }).waitFor()
+      assert.equal(await page.locator('.stamp:not(.badge), .lie').count(), 0)
+      assert.doesNotMatch(await page.locator('#flip-result').innerText(), ACCUSING)
+      assert.deepEqual((await perceivable(page)).red, [])
+    })
+  }
+}
+
+scenarios['the three tabs: the evals load nothing heavy until opened, and leaving closes them'] = async () => {
+  await on({ evals: 'export function mountEvals(el) { el.append(`mounted ${globalThis.__mounts = (globalThis.__mounts ?? 0) + 1}`) }' }, async page => {
+    const asked = []
+    page.on('request', r => asked.push(r.url()))
+    await toPlay(page)
+    assert.deepEqual(await page.locator('nav.tabs button').allTextContents(), ['X-Ray & Tamper Lab', 'Blind Guess', 'Verified Evals'])
+    const current = () => page.locator('nav.tabs [aria-current="page"]').textContent()
+    assert.equal(await current(), 'X-Ray & Tamper Lab')
+    assert.equal(await page.evaluate(() => globalThis.__mounts), undefined)
+    await tab(page, 'Verified Evals').click()
+    await page.getByText('mounted 1').waitFor()
+    assert.equal(await current(), 'Verified Evals')
+    assert.equal(await page.locator('main').isHidden(), true)
+    assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SUMMARY')
+    await toLabTab(page)
+    assert.equal(await page.locator('main').isVisible(), true)
+    assert.equal(await page.locator('#receipts-drawer').getAttribute('open'), null)
+    await tab(page, 'Verified Evals').click()
+    assert.equal(await page.evaluate(() => globalThis.__mounts), 1, 'mounted once')
+    assert.deepEqual(asked.filter(u => /gguf|grammar|eval-receipts/.test(u)), [])
+    // A link opened from here is judged on screen.
+    await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
+    await headline(page, 'A friend shared this story')
+    assert.equal(await page.locator('main').isVisible(), true)
+  })
+}
+
+scenarios['a shared link opens the verifier without the lab\'s controls or badge'] = async () => {
+  await on({ hash: link() }, async page => {
+    await headline(page, 'Is this AI honest?')
+    for (const chrome of ['nav.tabs', '.badge', '#simd', '#label']) assert.equal(await page.locator(chrome).isVisible(), false, chrome)
+    assert.equal(await page.locator('.brand').isVisible(), true)
+    await button(page, 'Honest').click()
+    await button(page, 'Dare someone back').click()
+    assert.equal(await page.locator('nav.tabs').isVisible(), true)
   })
 }
 
@@ -1137,7 +1385,7 @@ const perceivable = page => page.evaluate(() => {
   const red = [...document.body.querySelectorAll('*')].filter(e => {
     if (!e.getClientRects().length) return false
     const s = getComputedStyle(e)
-    return [s.color, s.backgroundColor, s.borderTopWidth !== '0px' && s.borderTopColor, s.borderLeftWidth !== '0px' && s.borderLeftColor, s.textDecorationLine !== 'none' && s.textDecorationColor].includes(lie)
+    return [s.color, s.backgroundColor, s.borderTopWidth !== '0px' && s.borderTopColor, s.borderLeftWidth !== '0px' && s.borderLeftColor, s.textDecorationLine !== 'none' && s.textDecorationColor, e instanceof SVGElement && s.fill, e instanceof SVGElement && s.stroke, s.outlineStyle !== 'none' && s.outlineColor].includes(lie) || s.boxShadow.includes(lie)
   }).map(e => e.tagName + '.' + e.className)
   const labels = [...document.querySelectorAll('[aria-label], [title], [alt]')].map(e => [e.ariaLabel, e.title, e.alt].join(' '))
   return { text: [document.body.innerText, document.getElementById('announce').textContent, ...labels].join(' '), red, lie, token: root.getPropertyValue('--lie').trim() }
@@ -1151,7 +1399,7 @@ scenarios['accusation guard: only tamper_detected is ever shown as a lie'] = asy
       const name = `${verdict.code}/${verdict.reason}`, seen = await perceivable(page)
       const title = (await page.locator('#headline').innerText()).replace(/^[✓✕?]\s*/, '')
       if (title !== expected) problems.push(`${name}: headline "${title}"`)
-      assert.equal(seen.lie, 'rgb(166, 33, 20)', 'the probe reads --lie')
+      assert.equal(seen.lie, LIE_RGB, 'the probe reads --lie')
       const accuses = verdict.code === 'tamper_detected'
       if (ACCUSING.test(seen.text) !== accuses && !(accuses && expected.startsWith('Same words'))) problems.push(`${name}: accusing words: ${seen.text.match(ACCUSING)?.[0] ?? 'none'}`)
       if (!!seen.red.length !== accuses) problems.push(`${name}: lie colour on ${seen.red.join() || 'nothing'}`)
@@ -1204,10 +1452,10 @@ scenarios['mount(root, deps) returns the app and uses the client it is given'] =
     const before = app.state
     await app.ready
     await new Promise(ok => setTimeout(ok, 300))
-    return { before, after: app.state, made: made.length, cards: document.querySelectorAll('button.card').length }
+    return { after: app.state, made: made.length, stories: document.querySelectorAll('main .story').length, before }
   }, new URL('js/app.js', server.url).href)
   await context.close()
-  assert.deepEqual(result, { before: 'guess', after: 'guess', made: 1, cards: 2 })
+  assert.deepEqual(result, { before: 'play', after: 'play', made: 1, stories: 1 })
 }
 
 scenarios['receipts drawer: hidden without evals.js, mounted once when it exists'] = async () => {
@@ -1260,27 +1508,39 @@ const inspect = () => {
   return [...new Set(problems)]
 }
 
+/** The same checks with the text at 200%. */
+async function zoomed(name, page) {
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%' })
+  const found = await page.evaluate(inspect)
+  await page.evaluate(() => { document.documentElement.style.fontSize = '' })
+  return found.map(p => `${name} (200% text): ${p}`)
+}
+
 /** Visits every state and calls visit(name, page) on each. */
 async function tour(options, visit) {
-  await on({ ...options, fake: { loadDelay: 0 } }, async page => {
-    await page.locator('#label', { hasText: LIVE }).waitFor()
-    await visit('1-guess', page)
-    await page.locator('button.card').first().click()
-    await visit('2-reveal', page)
-    await button(page, 'Now make your own').click()
-    await page.locator('.models button').first().waitFor()
-    await visit('3-play', page)
+  await on({ ...options, fake: { loadDelay: 0 }, evals: 'export function mountEvals(el) { el.append("rows") }' }, async page => {
+    await toPlay(page)
+    await visit('1-lab', page)
     await page.locator('.story button.word', { hasText: 'park' }).click()
     await page.locator('button.choice').first().waitFor()
-    await visit('3-play-choices', page)
+    await visit('1-lab-choices', page)
     await page.locator('button.choice').first().click()
     await page.locator('#fork').waitFor()
-    await visit('3-play-fork', page)
-    await button(page, 'Dare a friend').click()
-    await visit('4-dare', page)
+    await visit('1-lab-fork', page)
+    await page.locator('#flip').click()
+    await page.locator('#flip-result', { hasText: 'comparisons' }).waitFor()
+    await visit('1-lab-flip', page)
     await button(page, 'Hide one lie').click()
-    await headline(page, 'Your link is ready')
-    await visit('4-dare-link', page)
+    await linked(page)
+    await visit('1-lab-link', page)
+    await toGuessTab(page)
+    await headline(page, 'Tap the liar')
+    await visit('2-guess', page)
+    await page.locator('button.card').first().click()
+    await visit('2-reveal', page)
+    await tab(page, 'Verified Evals').click()
+    await page.getByText('rows', { exact: true }).waitFor()
+    await visit('3-evals', page)
   })
   await on({ ...options, hash: link({ honest: false }) }, async page => {
     await headline(page, 'Is this AI honest?')
@@ -1292,6 +1552,10 @@ async function tour(options, visit) {
   await on({ ...options, hash: link() }, async page => {
     await button(page, 'Honest').click()
     await visit('7-verdict-honest', page)
+    await button(page, 'Dare someone back').click()
+    await button(page, 'Send it honest').click()
+    await linked(page)
+    await visit('4-dare-link', page)
   })
   await on({ ...options, hash: link({ kind: 'fork' }), fake: { checkTokens: 400, checkDelay: 50 } }, async page => {
     await visit('5-landing-short', page)
@@ -1305,38 +1569,40 @@ async function tour(options, visit) {
   })
 }
 
-const looks = []
-for (const scheme of ['light', 'dark']) for (const [width, height] of FAST ? [[375, 667]] : [[375, 667], [1280, 800]]) looks.push({ scheme, width, height })
-for (const look of looks) {
-  scenarios[`${look.scheme} ${look.width}px: contrast, targets, line boxes, no overflow, in every state`] = async () => {
+for (const [width, height] of FAST ? [[375, 667]] : [[375, 667], [1280, 800]]) {
+  scenarios[`${width}px: contrast, targets, line boxes, no overflow, in every state`] = async () => {
     const problems = []
-    await tour(look, async (name, page) => {
+    await tour({ scheme: 'dark', width, height }, async (name, page) => {
       for (const p of await page.evaluate(inspect)) problems.push(`${name}: ${p}`)
       // Hover and focus must stay readable too.
-      const last = page.locator('button:visible').last()
+      const last = page.locator('button:visible:enabled').last()
       if (await last.count()) {
         await last.hover()
         for (const p of await page.evaluate(inspect)) problems.push(`${name} (hover): ${p}`)
         await page.mouse.move(0, 0)
       }
-      const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor)
-      assert.equal(bg, look.scheme === 'dark' ? 'rgb(21, 19, 15)' : 'rgb(251, 248, 241)', 'follows the system theme')
+      assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), INK)
+      if (FAST) problems.push(...await zoomed(name, page)) // the full run has a tour of its own for this
       if (SHOTS) {
         fs.mkdirSync('tests/ui-fakes/screenshots', { recursive: true })
-        await page.screenshot({ path: path.join('tests/ui-fakes/screenshots', `${name}-${look.scheme}-${look.width}.jpg`), type: 'jpeg', quality: 55, fullPage: name !== '1-guess' })
+        await page.screenshot({ path: path.join('tests/ui-fakes/screenshots', `${name}-${width}.jpg`), type: 'jpeg', quality: 55, fullPage: true })
       }
     })
     assert.deepEqual(problems, [])
   }
 }
 
-scenarios['200% text: nothing is cut off or scrolls sideways'] = async () => {
-  const problems = []
-  await tour({}, async (name, page) => {
-    await page.evaluate(() => { document.documentElement.style.fontSize = '200%' })
-    for (const p of await page.evaluate(inspect)) problems.push(`${name}: ${p}`)
-    await page.evaluate(() => { document.documentElement.style.fontSize = '' })
+scenarios['a light system theme still gets the dark workbench'] = async () => {
+  await on({ scheme: 'light', fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), INK)
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark')
   })
+}
+
+if (!FAST) scenarios['200% text: nothing is cut off or scrolls sideways'] = async () => {
+  const problems = []
+  await tour({}, async (name, page) => { problems.push(...await zoomed(name, page)) })
   assert.deepEqual(problems, [])
 }
 
@@ -1355,14 +1621,14 @@ async function slowPhone() {
   page.on('response', r => { if (!/\.(wasm|gguf)$|evals\.js$/.test(r.url())) seen.set(r.url(), r.body().then(b => zlib.gzipSync(b).length, () => 0)) })
   const started = Date.now()
   await page.goto(server.url, { waitUntil: 'commit' })
-  await page.locator('button.card:enabled').nth(1).waitFor({ state: 'visible' })
+  await page.locator('.story button.word:enabled').first().waitFor({ state: 'visible' })
   const ready = Date.now() - started
   const bytes = (await Promise.all(seen.values())).reduce((a, b) => a + b, 0)
   await context.close()
   return { ready, bytes }
 }
 
-if (BROWSER === 'chromium') scenarios['on a slow phone the cards can be tapped within 1 s and the first screen is under 100 KB'] = async () => {
+if (BROWSER === 'chromium') scenarios['on a slow phone the recorded story can be tapped within 1 s and the first screen is under 100 KB'] = async () => {
   // script/test runs the other suites at the same time, so take the best of up to three.
   let best
   for (let attempt = 0; attempt < 3 && !(best?.ready < 1000); attempt++) {
@@ -1378,9 +1644,88 @@ const realReady = fs.existsSync('web/js/worker-engine.js') && fs.existsSync('web
 if (realReady) scenarios['real worker and 260K model: the whole loop'] = () => wholeLoop({ real: true })
 else console.log('  NOT RUN: the real-worker loop. web/js/worker-engine.js and web/data/recorded-demo.json (Ticket 2) are not here yet.')
 
+// ---- the engine's telemetry and build choice (additive: verify_protocol.mjs pins everything else) --------------
+scenarios['worker core: each step is timed and its heap allocations counted'] = async () => {
+  const { createEngine } = await import('../web/js/worker-engine.js')
+  const manifest = JSON.parse(read('web/wasm/manifest.json')), model = manifest.models[0]
+  const engine = createEngine({ wasm: fs.readFileSync('web/wasm/' + manifest.builds[0].file), gguf: fs.readFileSync('web/' + model.url) })
+  const gen = engine.steps({ prompt_ids: [1, 403, 407, 261, 378], n_gen: 8, seed: 1, temp_centi: 80, forks: [] })
+  const yields = []
+  let step
+  while (!(step = gen.next()).done) yields.push(step.value)
+  assert.equal(yields.length, 13)
+  assert.ok(yields.every(y => Object.keys(y).join() === 'index,token,dtMs,allocs' && y.dtMs >= 0 && Number.isInteger(y.allocs)), JSON.stringify(yields[0]))
+  const { telemetry } = step.value
+  assert.deepEqual(Object.keys(telemetry), ['elapsedMs', 'tokPerSec', 'allocsDelta'])
+  assert.equal(telemetry.allocsDelta, 0, 'decoding allocates nothing')
+  assert.ok(telemetry.elapsedMs > 0 && telemetry.tokPerSec > 0, JSON.stringify(telemetry))
+  // A coarse browser clock can read the same time throughout: then there is no speed to state. No await while it is
+  // stubbed, so no other scenario sees it.
+  let frozen
+  performance.now = () => 0
+  try {
+    const run = engine.steps({ prompt_ids: [1, 403], n_gen: 2, seed: 1, temp_centi: 80, forks: [] })
+    while (!(frozen = run.next()).done);
+  } finally { delete performance.now }
+  assert.deepEqual([frozen.value.telemetry.elapsedMs, frozen.value.telemetry.tokPerSec], [0, null])
+}
+
+scenarios['real worker: the SIMD choice can be forced, the hashes stay the same, and tokens carry timings'] = async () => {
+  await on({ real: true }, async page => {
+    await page.locator('#label', { hasText: LIVE }).waitFor({ timeout: 30000 })
+    const got = await page.evaluate(async url => {
+      const { EngineClient } = await import(url)
+      const client = new EngineClient(), tokens = [], from = []
+      client.on('token', t => tokens.push(t))
+      client.on('progress', p => from.push(p.from))
+      const run = async options => {
+        const info = await client.load('stories260K', options)
+        const story = await client.story({ text: 'Once upon a time', seed: 1, n_gen: 12 })
+        return { info, final: story.receipt.final, telemetry: story.telemetry, inReceipt: 'telemetry' in story.receipt }
+      }
+      const auto = await run(), scalar = await run({ simd: false }), simd = await run({ simd: true })
+      const lie = await client.lie(await client.story({ text: 'Once upon a time', seed: 1, n_gen: 12 }))
+      client.dispose()
+      return { auto, scalar, simd, token: tokens[0], from: [...new Set(from)], lied: Object.keys(lie.story.telemetry) }
+    }, new URL('js/worker-engine.js', server.url).href)
+    const keys = ['key', 'model_id', 'label', 'layers', 'ctx', 'engine_id', 'simd', 'selftest_ok']
+    for (const one of [got.auto, got.scalar, got.simd]) assert.deepEqual(Object.keys(one.info), keys)
+    assert.deepEqual([got.auto.info.engine_id, got.scalar.info.engine_id, got.simd.info.engine_id], ['aedfe73d', '025d550b', 'aedfe73d'])
+    assert.deepEqual([got.auto.info.simd, got.scalar.info.simd, got.simd.info.simd], [true, false, true])
+    assert.equal(got.scalar.final, got.auto.final, 'the two builds are bit-identical')
+    assert.deepEqual(got.from, ['cache'], 'switching builds reads the saved model')
+    assert.deepEqual(Object.keys(got.token), ['job', 'index', 'text', 'dtMs', 'allocs'])
+    assert.equal(got.auto.inReceipt, false)
+    assert.equal(got.auto.telemetry.allocsDelta, 0)
+    assert.deepEqual(got.lied, ['elapsedMs', 'tokPerSec', 'allocsDelta'])
+  })
+}
+
+scenarios['real worker: a browser without SIMD gets the scalar build even when SIMD is asked for'] = async () => {
+  await on({ real: true }, async page => {
+    await page.locator('#label', { hasText: LIVE }).waitFor({ timeout: 30000 })
+    // The worker's probe no longer validates, as on a browser without SIMD.
+    const source = read('web/js/worker-engine.js'), probe = 'new Uint8Array([0, 97, 115, 109,'
+    assert.equal(source.split(probe).length, 2)
+    await page.context().route('**/js/worker-engine.js', r => r.fulfill({ contentType: 'text/javascript', body: source.replace(probe, 'new Uint8Array([1, 97, 115, 109,') }))
+    const info = await page.evaluate(async url => {
+      const { EngineClient } = await import(url)
+      const client = new EngineClient(), got = await client.load('stories260K', { simd: true })
+      client.dispose()
+      return got
+    }, new URL('js/worker-engine.js', server.url).href)
+    assert.deepEqual([info.simd, info.engine_id], [false, '025d550b'])
+  })
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 const only = args.find(a => a.startsWith('--only='))?.slice(7)
-const queue = Object.entries(scenarios).filter(([name]) => !only || name.includes(only)), failed = []
+// script/test_fast must finish in 20 s with the other suites beside it, so the slow focus, cancel and animation paths
+// run only in full (script/test, CI, or without --fast).
+const FULL_ONLY = ['the latest model choice wins', 'cancelling a check does not leave', 'pressing a size button', 'a new story beats a fork', 'location line', 'beam plays',
+  'search reads the real probes', 'a late result never pulls', 'leaving while the page looks', 'takes 16 swapped words', 'nothing queues unseen', 'a cached model reloads',
+  'a screen that was still starting', 'the right card is the liar']
+const queue = Object.entries(scenarios).filter(([name]) => only ? name.includes(only) : !(FAST && FULL_ONLY.some(part => name.includes(part)))), failed = []
 // The timing test needs a quiet machine; everything else runs a few at a time.
 const quiet = queue.filter(([name]) => name.includes('slow phone') || name.includes('beam plays')), busy = queue.filter(entry => !quiet.includes(entry))
 const runOne = async ([name, run]) => {
@@ -1389,7 +1734,8 @@ const runOne = async ([name, run]) => {
   catch (error) { failed.push(name); console.log(`FAIL ${name}\n  ${error.message.split('\n').slice(0, 40).join('\n  ')}`) }
 }
 for (const entry of quiet) await runOne(entry)
-await Promise.all(Array.from({ length: 6 }, async () => { while (busy.length) await runOne(busy.shift()) }))
+// In full mode this runs beside the protocol suite's timing checks, so it takes fewer cores.
+await Promise.all(Array.from({ length: FAST ? 6 : 3 }, async () => { while (busy.length) await runOne(busy.shift()) }))
 await browser.close()
 server.close()
 console.log(`verify_ui (${BROWSER}${FAST ? ', fast' : ''}): ${queue.length - failed.length} of ${queue.length} passed`)
