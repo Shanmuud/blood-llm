@@ -2,7 +2,9 @@
 
 **Flip one bit in an AI and its story can read the same, but your browser tab re-runs it and catches the lie.**
 
-A web page that runs a small language model in your own tab. It shows you two stories, one of them made by a model with a single flipped weight bit, and lets your tab find the difference. You can then fork a story at any word and send a friend a link that asks: *can you tell?*
+A web page that runs a small language model in your own tab. It puts an honest engine and a 1-bit flipped engine side by side: both write the same words, while a chained SHA-256 of every layer splits at the first affected word and layer, and binary search finds it in about 10 comparisons. You can fork a story at any word, flip a bit of your own, and copy a receipt URL that any other browser can re-run and check.
+
+**Live:** [blood.rishi.boo](https://blood.rishi.boo) · mirror: [shanmuud.github.io/blood-llm](https://shanmuud.github.io/blood-llm/)
 
 No server, no account, no analytics. The plan and the frozen contracts are in [`PLAN.md`](PLAN.md).
 
@@ -10,11 +12,13 @@ No server, no account, no analytics. The plan and the frozen contracts are in [`
 
 Three tabs, under a strip that shows what the engine is doing: tokens per second, size, imports, heap allocations per token, FMAs and the build in use. The **SIMD128** switch swaps in the other build, replays your prompt and says whether the final SHA-256 is the same.
 
-1. **X-Ray & Tamper Lab.** Opens on a recorded round, then goes live. Run a prompt and read the SHA-256 of every layer. Tap a word of the answer to see what else the model weighed, and fork the story there. **Inject 1-bit weight flip** changes one bit, re-runs the story and halves its way to the first word affected, then to the layer.
+1. **X-Ray & Tamper Lab.** A plain explainer and three steps, then the **stealth duel**: the honest engine and the 1-bit flipped engine side by side. It opens on a recorded flip; **Replay stealth corruption** writes both stories in lockstep, snaps the first diverged layer (`park`, layer 4 of 5) and plays the binary search. **Flip a new 1-bit weight** flips a bit of your own story, shows where (tensor, layer, byte, mask) and searches for it. Tap a word of the honest story to see its layer hashes on both cards and what else the model weighed, and fork the story there. Below: prompt, model and sampling, and the **verifiable receipt URL** card.
 2. **Blind Guess.** Two identical stories. Tap the one you think was tampered with.
 3. **Verified Evals.** Longer receipts, loaded only when you open them.
 
-**Dare.** From the lab, send a story honest or hide one flipped bit in it. The link does not say which: your friend's tab finds out.
+**Receipt URLs.** **Copy honest receipt (#r=)** or **Copy flipped receipt (#r=)** puts a self-contained URL on your clipboard: the prompt, the seed and 4 bytes of every layer hash. Open it in Safari, Firefox or on your phone and that browser re-runs the model and checks the bits. The box around it reads the same for both; only a check says which one it is.
+
+**How it works.** Four cards below the lab: why AI runs normally drift, catching one flipped bit in 10 comparisons, declared forks vs hidden lies, and what this proves and does not.
 
 ## Run it
 
@@ -50,7 +54,7 @@ The page tests replace the model with a stand-in (`tests/ui-fakes/`). `./script/
 - "First word affected" is not "the word someone attacked": the flipped bit can come a few words earlier.
 - A link that cannot be judged (damaged, another engine version, a browser that computes differently) is never shown as tampered with. Only a real difference in the numbers, or a word the model did not choose and the link did not declare, is.
 - SmolLM2 accepts plain English letters, numbers and punctuation only.
-- Real iPhone, real Safari and real ARM64 results are launch gates in `PLAN.md` section 9, not claims made here.
+- CI (13 of 13 jobs green on `main`) runs the engine and the page bit-identically on Linux x86-64, Linux ARM64 (Neoverse-V3), macOS on Apple M1, Chromium, Firefox, WebKit and real Safari 27.2. Real iPhone and Android phones are not tested yet: they stay launch gates in `PLAN.md` section 9.
 
 ## Credits
 

@@ -23,7 +23,11 @@ const WHAT_THIS_PROVES = 'Your tab ran the same model with the same words and co
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
 const STORY = DEMO.words.map(w => w.text).join('')
 const LAB = 'X-ray every token. Flip one bit.', GUESS = 'One of these AIs was tampered with. Tap the liar.'
-const LIE_RGB = 'rgb(255, 92, 114)', INK = 'rgb(9, 9, 9)'
+const LIE_RGB = 'rgb(255, 92, 114)', INK = 'rgb(9, 9, 9)', OK_RGB = 'rgb(52, 211, 153)'
+// RIS-32: a story leaves the lab as a verifiable receipt URL. Nothing on the page dares anyone.
+const HONEST_RECEIPT = 'Copy honest receipt (#r=)', FLIPPED_RECEIPT = 'Copy flipped receipt (#r=)'
+const MAKE_OWN = 'Make your own receipt', RECEIPT_SCREEN = 'Make a verifiable receipt URL.'
+const DARE = /dare (a friend|someone)|send this to a friend|can they tell/i
 
 const server = await serve()
 const browser = await playwright[BROWSER].launch()
@@ -142,10 +146,10 @@ async function wholeLoop(options) {
     assert.ok(after[position].trim().startsWith(picked), `the fork changes the word that was tapped: ${after[position]} / ${picked}`)
     assert.notEqual(after[position], before[position])
     assert.equal(await storyText(page.locator('.story').first()), ownText, 'the honest story stays')
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     await linked(page)
     honestUrl = await page.locator('#link').inputValue()
-    await button(page, 'Hide one lie').click()
+    await button(page, FLIPPED_RECEIPT).click()
     await page.waitForFunction(url => (document.getElementById('link')?.value ?? url) !== url, honestUrl, { timeout: 30000 })
     lieUrl = await page.locator('#link').inputValue()
   })
@@ -179,7 +183,8 @@ scenarios['copy is the plan\'s own, character for character'] = async () => {
   const plan = read('PLAN.md')
   const lines = [...TABLE.slice(0, -1).map(([, headline]) => headline.replace('"park"', '"…"')),
     "Caught. The numbers don't match.", "First word affected: 'park', layer 4 of 5.", 'Found in 10 comparisons.', "The numbers don't match",
-    GUESS, 'Send this to a friend. Can they tell?', 'Re-running 48 words in your tab…', LIVE, WHAT_THIS_PROVES,
+    // PLAN.md's "Send this to a friend. Can they tell?" is dropped on purpose (RIS-32; ui-design.md, Words and honesty).
+    GUESS, 'Re-running 48 words in your tab…', LIVE, WHAT_THIS_PROVES,
     'This story needs a 19 MB model', 'This model only takes plain English letters, numbers and punctuation.', 'This story is hard to fake. Try another one.']
   assert.deepEqual(lines.filter(line => !plan.includes(line)), [], 'not in PLAN.md')
   assert.doesNotMatch(read('web/js/app.js') + read('web/index.html'), /[\u2018\u2019\u201c\u201d]/, 'curly quotes; the plan writes straight ones')
@@ -254,7 +259,7 @@ for (const [name, fake] of [['the engine never loads', { loadNeverResolves: true
       await page.locator('.story button.word', { hasText: 'park' }).click()
       assert.equal(await page.locator('button.choice, #choices').count(), 0)
       assert.match(await page.locator('#matrix').innerText(), /park/)
-      assert.doesNotMatch((await main(page)).replace('Hide one lie', ''), ACCUSING)
+      assert.doesNotMatch(await main(page), ACCUSING)
     })
   }
 }
@@ -321,10 +326,10 @@ scenarios['keyboard only: guess, catch, fork, dare'] = async () => {
     assert.match(await page.locator('#fork').innerText(), /New words/)
     assert.deepEqual((await calls(page, 'story')).at(-1).forks, [[DEMO.words.find(w => w.text === ' park').start - DEMO.recipe.prompt_ids.length, 500]])
 
-    assert.match(await main(page), /Send this to a friend\. Can they tell\?/)
-    const [a, b] = await Promise.all(['Send it honest', 'Hide one lie'].map(n => button(page, n).boundingBox()))
+    assert.match(await main(page), /Verifiable receipt URL/i)
+    const [a, b] = await Promise.all([HONEST_RECEIPT, FLIPPED_RECEIPT].map(n => button(page, n).boundingBox()))
     assert.deepEqual([Math.round(a.width), Math.round(a.height)], [Math.round(b.width), Math.round(b.height)], 'two equal buttons')
-    await tabTo(button(page, 'Send it honest'))
+    await tabTo(button(page, HONEST_RECEIPT))
     await page.keyboard.press('Enter')
     await linked(page)
     assert.equal(await focused(page), 'link-ready')
@@ -374,28 +379,62 @@ scenarios['the beam plays the real probes, and not at all with reduced motion'] 
   })
 }
 
-scenarios['dare: the preview and share text never say which one it is'] = async () => {
+scenarios['receipt card: both receipts copy themselves and read the same, only the URL differs'] = async () => {
   await on({}, async page => {
     await page.locator('#label', { hasText: LIVE }).waitFor()
     await playRound(page)
+    assert.match(await page.locator('#dare h2').textContent(), /Verifiable receipt URL/i)
     const previews = []
-    for (const choice of ['Send it honest', 'Hide one lie']) {
+    for (const choice of [HONEST_RECEIPT, FLIPPED_RECEIPT]) {
+      await page.evaluate(() => { delete globalThis.__copied })
       await button(page, choice).click()
       await linked(page)
       const url = await page.locator('#link').inputValue()
       assert.ok(url.startsWith(server.url + '#r='), url)
+      // The button says "Copy": the URL is on the clipboard without a second press.
+      await page.waitForFunction(u => globalThis.__copied === u, url)
+      await page.locator('#copy-status', { hasText: 'Receipt URL copied.' }).waitFor()
       await button(page, 'Copy link').click()
       await button(page, 'Share…').click()
-      assert.equal(await page.evaluate(() => globalThis.__copied), url)
       const shared = await page.evaluate(() => globalThis.__shared)
       assert.equal(shared.url, url)
-      await page.locator('#copy-status', { hasText: 'Link copied.' }).waitFor()
       previews.push({ preview: (await page.locator('#dare').innerText()).replace(url, ''), share: { ...shared, url: '' }, url })
     }
     assert.equal(previews[1].preview, previews[0].preview)
     assert.deepEqual(previews[1].share, previews[0].share)
     assert.notEqual(previews[1].url, previews[0].url)
+    assert.doesNotMatch(previews[0].preview + JSON.stringify(previews[0].share), DARE)
     assert.equal((await calls(page, 'lie')).length, 1)
+  })
+}
+
+scenarios['receipt card: the flipped receipt is the flip on screen, not another one'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('#flip').click()
+    await page.locator('#flip-result', { hasText: 'Found in 10 comparisons.' }).waitFor()
+    await button(page, FLIPPED_RECEIPT).click()
+    await linked(page)
+    assert.equal((await calls(page, 'lie')).length, 1, 'the receipt carries the flip both cards show')
+    const link = decodeFragment(new URL(await page.locator('#link').inputValue()).hash)
+    assert.equal(link.kind, 'trace')
+    assert.notEqual(link.final16, DEMO.honest.final.slice(0, 32))
+  })
+}
+
+scenarios['no dare copy anywhere: not in the source, the lab, or after a verdict'] = async () => {
+  for (const file of ['web/index.html', 'web/js/app.js']) assert.doesNotMatch(read(file), DARE, file)
+  await on({}, async page => {
+    await toPlay(page)
+    assert.doesNotMatch(await page.locator('body').innerText(), DARE)
+  })
+  await on({ hash: link() }, async page => {
+    await button(page, 'Honest').click()
+    await headline(page, HONEST)
+    assert.doesNotMatch(await page.locator('body').innerText(), DARE)
+    await button(page, MAKE_OWN).click()
+    await headline(page, RECEIPT_SCREEN)
+    assert.doesNotMatch(await page.locator('body').innerText(), DARE)
   })
 }
 
@@ -413,9 +452,9 @@ scenarios['landing: trace links ask first, short links offer to check, damaged l
     assert.equal(await page.locator('details.proves').getAttribute('open'), null)
     await page.locator('details.proves summary').click()
     assert.equal(await page.locator('details.proves p').textContent(), WHAT_THIS_PROVES)
-    await button(page, 'Dare someone back').click()
-    await headline(page, 'Send this to a friend. Can they tell?')
-    await button(page, 'Send it honest').click()
+    await button(page, MAKE_OWN).click()
+    await headline(page, RECEIPT_SCREEN)
+    await button(page, HONEST_RECEIPT).click()
     await linked(page)
   })
   await on({ hash: link({ honest: false }) }, async page => {
@@ -493,7 +532,7 @@ for (const [method, code, message] of [['story', 'bad_text', 'This model only ta
         await page.locator('#own-text').fill('café')
         await button(page, 'Run').click()
       } else {
-        await button(page, 'Hide one lie').click()
+        await button(page, FLIPPED_RECEIPT).click()
       }
       await page.locator('main p').filter({ hasText: message }).waitFor()
       assert.equal(await announced(page), message)
@@ -599,11 +638,11 @@ scenarios['focus is never dropped while a fork or a link is made or cancelled'] 
     assert.equal(await park.getAttribute('aria-expanded'), 'false')
 
     await set(page, { errors: {}, linkDelay: 5000 })
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     assert.equal(await active(page), 'Cancel')
     await page.keyboard.press('Enter')
     await page.getByText('Cancelled.').first().waitFor()
-    assert.equal(await active(page), 'Send it honest')
+    assert.equal(await active(page), HONEST_RECEIPT)
   })
 }
 
@@ -630,7 +669,7 @@ scenarios['a failed download says so and can be tried again'] = async () => {
 
 scenarios['dare without a story or an engine still has a way out'] = async () => {
   await on({ hash: link().slice(0, -5), fake: { loadError: 'wasm_failed' } }, async page => {
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     await page.locator('main p', { hasText: "This browser can't run the live parts" }).waitFor()
     await button(page, 'Back to the start').click()
     await headline(page, 'Tap the liar')
@@ -646,7 +685,7 @@ scenarios['cancelling a check does not leave the takeover stuck'] = async () => 
     await button(page, 'Check it').click()
     await button(page, 'Cancel').click()
     await button(page, 'Check it').click()
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     await button(page, 'Back to the story').click()
     await page.locator('button.word').first().waitFor({ timeout: 20000 })
   })
@@ -660,7 +699,7 @@ scenarios['no stale download note, and the link box shows whole lines'] = async 
   })
   await on({}, async page => {
     await toPlay(page)
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     const box = await page.locator('#link').evaluate(e => {
       const s = getComputedStyle(e)
       return { pad: parseFloat(s.paddingTop) + parseFloat(s.paddingBottom), lines: e.clientHeight / parseFloat(s.lineHeight) }
@@ -696,20 +735,20 @@ scenarios['leaving a screen cancels the job it started'] = async () => {
     // The delay stays long: the old model is still there, so nothing may be loaded again.
     const loads = (await calls(page, 'load')).length
     await toLabTab(page)
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     await linked(page)
     assert.equal((await calls(page, 'load')).length, loads, 'a cancelled switch must not forget the model in use')
     await set(page, { loadDelay: 0 })
 
     await set(page, { linkDelay: 20000 })
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     let before = await cancels(page)
     await toGuessTab(page)
     assert.ok(await cancels(page) > before, 'the link job was left running')
 
     // The evals tab is another screen too.
     await toLabTab(page)
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     before = await cancels(page)
     await tab(page, 'Verified Evals').click()
     assert.ok(await cancels(page) > before, 'left running behind the evals tab')
@@ -770,7 +809,7 @@ async function backToA15MStory(page) {
   await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
   await page.evaluate(h => { location.hash = h }, link({ kind: 'fork' }))
   await button(page, 'Check it').click()
-  await button(page, 'Dare someone back').click()
+  await button(page, MAKE_OWN).click()
   await button(page, 'Back to the story').click()
   await page.locator('.models button[aria-pressed="true"]', { hasText: '15M' }).waitFor()
 }
@@ -788,7 +827,7 @@ scenarios['an uncached model is never fetched again without a click that states 
     await page.locator('#own-status').getByText('This story needs a 19 MB model').waitFor()
     await page.locator('#flip').click()
     await page.locator('#flip-status').getByText('This story needs a 19 MB model').waitFor()
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     await page.locator('#dare-status').getByText('This story needs a 19 MB model').waitFor()
     assert.equal(await loadsOf(page, 'stories15M-q4_0'), before, 'downloaded without the size click')
     await page.locator('#dare-status').getByRole('button', { name: 'Download 19 MB' }).click()
@@ -838,13 +877,13 @@ scenarios['a story takes 16 swapped words at most, so its link always opens'] = 
     assert.equal((await lastForks()).length, 16)
     const asked = (await calls(page, 'forkChoices')).length
     await mine.nth(16).click()
-    await page.locator('#choices').getByText('A link can carry 16 swapped words. Pick an earlier word, or dare a friend with this one.').waitFor()
+    await page.locator('#choices').getByText('A link can carry 16 swapped words. Pick an earlier word, or make a receipt URL for this one.').waitFor()
     assert.equal(await active(page), 'Close')
     assert.equal((await calls(page, 'forkChoices')).length, asked, 'nothing is asked of the model for a swap that cannot be made')
     await button(page, 'Close').click()
     await swap(mine.nth(15)) // the last swapped word can still be swapped again
     assert.equal((await lastForks()).length, 16)
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     await linked(page)
     assert.equal(decodeFragment(new URL(await page.locator('#link').inputValue()).hash).forks.length, 16)
     await swap(mine.nth(2)) // and an earlier one, which drops the swaps after it
@@ -877,7 +916,7 @@ scenarios['a recorded round that did not load can be tried again'] = async () =>
   })
   round.down = true
   await on({ round, allow, hash: '#r=zzzz' }, async page => {
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     await page.locator('main p', { hasText: "The recorded round didn't load." }).waitFor()
     await page.waitForFunction(text => document.getElementById('announce').textContent === text, "The recorded round didn't load.", { timeout: 3000 })
     assert.doesNotMatch(await main(page), /browser can't run/, 'a failed download is not the browser')
@@ -885,7 +924,7 @@ scenarios['a recorded round that did not load can be tried again'] = async () =>
     await button(page, 'Try again').waitFor()
     round.down = false
     await button(page, 'Try again').click()
-    await button(page, 'Send it honest').waitFor()
+    await button(page, HONEST_RECEIPT).waitFor()
   })
 }
 
@@ -936,12 +975,12 @@ scenarios['a screen that was still starting keeps focus on its headline and says
     })
   }
   await on({ fake: { hold: 'load' }, hash: '#r=zzzz' }, async page => {
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     await page.getByText('Starting the model…').waitFor()
     await release(page)
-    await button(page, 'Send it honest').waitFor()
+    await button(page, HONEST_RECEIPT).waitFor()
     assert.equal(await focused(page), 'headline')
-    assert.equal(await announced(page), 'Ready. Choose how to send your story.')
+    assert.equal(await announced(page), 'Ready. Choose which receipt URL to make.')
   })
 }
 
@@ -991,13 +1030,13 @@ scenarios['a late result never pulls the visitor out of what they went on to do'
   await on({}, async page => {
     await toPlay(page)
     await set(page, { hold: 'link' })
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     const credit = page.locator('footer a').first()
     await credit.focus()
     await release(page)
     await linked(page)
     assert.ok(await credit.evaluate(e => e === document.activeElement), 'still on the credit')
-    assert.equal(await announced(page), 'Your link is ready')
+    assert.match(await announced(page), /^Your receipt URL is ready/)
   })
   // A download offer that arrives after they moved on does not take focus either.
   await on({}, async page => {
@@ -1018,7 +1057,7 @@ scenarios['pressing a size button keeps focus on the job it starts'] = async () 
       await page.locator('#own-text').fill('Tom had a dog')
       await button(page, 'Run').click()
     },
-    '#dare-status': async page => button(page, 'Send it honest').click(),
+    '#dare-status': async page => button(page, HONEST_RECEIPT).click(),
     '#flip-status': async page => page.locator('#flip').click(),
   }
   for (const [line, ask] of Object.entries(offers)) {
@@ -1041,28 +1080,28 @@ scenarios['pressing a size button keeps focus on the job it starts'] = async () 
 scenarios['a link that becomes ready leaves a visitor on the way back they moved to'] = async () => {
   await on({ hash: link() }, async page => {
     await button(page, 'Honest').click()
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     await set(page, { hold: 'link' })
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     await button(page, 'Back to the story').focus()
     await release(page)
     await linked(page)
     assert.equal(await active(page), 'Back to the story')
-    assert.equal(await announced(page), 'Your link is ready')
+    assert.match(await announced(page), /^Your receipt URL is ready/)
   })
 }
 
 scenarios['a visitor on "Back to the start" keeps it when a later screen arrives'] = async () => {
   await on({ fake: { hold: 'load' }, hash: '#r=zzzz' }, async page => {
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     await page.getByText('Starting the model…').waitFor()
     await button(page, 'Back to the start').focus()
     await release(page)
-    await button(page, 'Send it honest').waitFor()
+    await button(page, HONEST_RECEIPT).waitFor()
     assert.equal(await active(page), 'Back to the start')
-    assert.equal(await announced(page), 'Ready. Choose how to send your story.')
+    assert.equal(await announced(page), 'Ready. Choose which receipt URL to make.')
     await set(page, { hold: 'link' })
-    await button(page, 'Send it honest').click()
+    await button(page, HONEST_RECEIPT).click()
     await button(page, 'Back to the start').focus()
     await release(page)
     await linked(page)
@@ -1091,8 +1130,8 @@ scenarios['a recorded round that arrives late leaves a link opened meanwhile alo
     await good.arrive(page)
     await headline(page, HONEST)
     assert.equal((await calls(page, 'cancel')).length, 0, 'the check was not cancelled')
-    await button(page, 'Dare someone back').click() // and the live parts still start from here
-    await button(page, 'Send it honest').waitFor()
+    await button(page, MAKE_OWN).click() // and the live parts still start from here
+    await button(page, HONEST_RECEIPT).waitFor()
   })
   // It fails while a link's answer is on screen.
   const bad = held(true)
@@ -1109,8 +1148,8 @@ scenarios['a recorded round that arrives late leaves a link opened meanwhile alo
 scenarios['a disabled button looks disabled'] = async () => {
   await on({ fake: { linkDelay: 5000 } }, async page => {
     await toPlay(page)
-    await button(page, 'Send it honest').click()
-    const other = button(page, 'Hide one lie')
+    await button(page, HONEST_RECEIPT).click()
+    const other = button(page, FLIPPED_RECEIPT)
     await other.hover({ force: true })
     const style = await other.evaluate(e => { const s = getComputedStyle(e); return [e.disabled, s.cursor, s.borderTopStyle] })
     assert.deepEqual(style, [true, 'default', 'dashed'])
@@ -1127,18 +1166,122 @@ scenarios['the lab opens alive on the recorded round, before any engine work'] =
     await headline(page, LAB)
     assert.equal(await storyText(page.locator('main .story').first()), STORY.trim())
     assert.deepEqual(await page.locator('#matrix .cell dt').allTextContents(), ['L0', 'L1', 'L2', 'L3', 'L4', 'OUT'])
-    const last = DEMO.recipe.prompt_ids.length + DEMO.recipe.n_gen - 1
-    assert.deepEqual(await cells(page), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.honest.links, last, k, 5)), 'real hashes from the recording')
+    // It opens on the token where the recorded flip first shows: 'park', token 26.
+    const step = DEMO.verdict.step
+    assert.deepEqual(await cells(page), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.honest.links, step, k, 5)), 'real hashes from the recording')
     assert.equal(await page.locator('#matrix .final').textContent(), DEMO.honest.final)
-    // Green means a verified receipt (ui-design.md). A hash on its own proves nothing, so it is written in ink.
-    const green = await page.evaluate(() => [...document.querySelectorAll('body *')].filter(el => getComputedStyle(el).color === 'rgb(52, 211, 153)').map(el => el.textContent.slice(0, 20)))
-    assert.deepEqual(green, [], 'green outside a verdict')
-    const park = DEMO.words.find(w => w.text === ' park')
-    await page.locator('.story button.word', { hasText: 'park' }).click()
-    assert.deepEqual(await cells(page), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.honest.links, park.start, k, 5)), 'the tapped word')
+    // Green means "this equals the honest run's number beside it" (ui-design.md): never a hash on its own.
+    const green = await page.evaluate(ok => [...document.querySelectorAll('body *')].filter(el => getComputedStyle(el).color === ok).map(el => el.closest('#flip-matrix .cell.match') ? 'match' : el.textContent.slice(0, 20)), OK_RGB)
+    assert.ok(green.length > 0 && green.every(g => g === 'match'), `green outside a matching comparison: ${green}`)
+    const friends = DEMO.words.find(w => w.text === ' friends.')
+    await page.locator('.story button.word', { hasText: 'friends' }).click()
+    assert.deepEqual(await cells(page), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.honest.links, friends.start, k, 5)), 'the tapped word')
+    assert.deepEqual(await page.locator('#flip-matrix .cell dd').evaluateAll(all => all.map(d => d.firstChild.textContent)), [0, 1, 2, 3, 4, 5].map(k => hex8(DEMO.liar.links, friends.start, k, 5)), 'the flipped side, same token')
     assert.equal(await page.locator('#label').textContent(), 'Recorded round')
     assert.equal(await page.locator('#own-text').isDisabled(), true)
     assert.equal(await page.locator('#simd').isDisabled(), true)
+  })
+}
+
+scenarios['the lab explains itself: a plain lede, three steps, and how it works below'] = async () => {
+  await on({ width: 1280, height: 800, fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    assert.match(await page.locator('main .lede').textContent(), /runs bit-for-bit identically inside your browser tab/)
+    assert.deepEqual((await page.locator('main ol.steps li strong').allTextContents()).map(t => t.trim()), ['01 RUN IN YOUR TAB', '02 FLIP 1 WEIGHT BIT', '03 CATCH IT BY HASH'])
+    assert.match(await page.locator('#simd-note').innerText(), /aedfe73d.*025d550b/)
+    // The duel is above the fold on a laptop.
+    const top = await page.locator('#duel').evaluate(e => e.getBoundingClientRect().top)
+    assert.ok(top < 800 * 0.75, `the duel starts at ${top}px`)
+    const how = page.locator('#how-it-works')
+    assert.equal(await how.evaluate(e => !!e.closest('main')), false, 'outside the screen the verifier replaces')
+    assert.deepEqual((await how.locator('h3').allTextContents()).map(t => t.replace(/\s+/g, ' ').trim()),
+      ['01 / Why AI runs normally drift', '02 / Catching 1 flipped bit in 10 comparisons', '03 / Declared forks vs hidden lies', "04 / What this proves, and what it doesn't"])
+    const hrefs = await how.locator('a').evaluateAll(all => all.map(a => a.href))
+    assert.ok(hrefs.includes('https://github.com/Shanmuud/blood-llm'), hrefs.join())
+    const [a, b] = await Promise.all([0, 1].map(i => how.locator('article').nth(i).boundingBox()))
+    assert.equal(Math.round(a.y), Math.round(b.y), 'two by two on a laptop')
+  })
+  await on({ fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    const [a, b] = await Promise.all([0, 1].map(i => page.locator('#how-it-works article').nth(i).boundingBox()))
+    assert.ok(b.y > a.y, 'one column on a phone')
+    // The evals tab is a screen of its own.
+    await tab(page, 'Verified Evals').click()
+    assert.equal(await page.locator('#how-it-works').isVisible(), false)
+  })
+}
+
+scenarios['stealth duel: the recorded flip is side by side before any engine work'] = async () => {
+  await on({ fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    assert.match(await page.locator('#first h2').textContent(), /Honest engine/i)
+    assert.match(await page.locator('#flipped h2').textContent(), /1-bit flipped engine/i)
+    assert.equal(await storyText(page.locator('#flipped .story')), await storyText(page.locator('#first .story')), 'word for word the same')
+    assert.equal(await page.locator('#flipped button').count(), 0, 'only the honest story can be tapped')
+    assert.match(await page.locator('#duel-badge').textContent(), /IDENTICAL TEXT · 77\/77 TOKENS/)
+    assert.match(await page.locator('#duel-where').textContent(), /First word affected: 'park', layer 4 of 5 · Found in 10 comparisons\./)
+    assert.match(await page.locator('#flipped').innerText(), /tensor 38 · L3 · byte 937961 · mask 0x40/)
+    assert.equal((await page.locator('#flipped .story .stamp').textContent()).trim(), 'park')
+    assert.deepEqual(await page.locator('#flip-matrix .cell.stamp dt').allTextContents(), ['L3'])
+    const step = DEMO.verdict.step
+    assert.match(await page.locator('#flip-matrix .cell.stamp').innerText(), new RegExp(`DIVERGED[\\s\\S]*was ${hex8(DEMO.honest.links, step, 3, 5)}`))
+    assert.equal(await page.locator('#flip-matrix .final').textContent(), DEMO.liar.final)
+    assert.equal(await page.locator('#flip-matrix .cell.match').count(), 3, 'L0 to L2 equal the honest run')
+    assert.equal(await page.locator('#replay').isEnabled(), true, 'the recording replays without the engine')
+    assert.equal(await page.locator('#flip').isDisabled(), true)
+    assert.doesNotMatch(await main(page), ACCUSING)
+  })
+}
+
+scenarios['stealth duel: replay streams both stories in lockstep, snaps L3, then plays the probes'] = async () => {
+  await on({ motion: 'no-preference', fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    await page.locator('#replay').click()
+    await page.locator('#first .story .ahead').first().waitFor({ state: 'attached' }) // written words appear; the rest wait, hidden
+    assert.equal(await page.locator('#flipped .stamp').count(), 0, 'nothing is stamped while the words are written')
+    assert.ok(await page.locator('#flipped .story .ahead').count() > 0, 'the flipped story is written in lockstep')
+    await page.locator('#flip-matrix .cell.stamp').waitFor({ timeout: 10000 })
+    await page.locator('.story .beam').first().waitFor({ timeout: 10000 })
+    await page.locator('#flipped .story .stamp').waitFor({ timeout: 10000 })
+    assert.equal(await page.locator('.ahead, .beam, .dimmed').count(), 0)
+    assert.match(await announced(page), /Same words\. Different AI\. First word affected: 'park', layer 4 of 5\./)
+    assert.equal(await focused(page), 'replay', 'the button keeps focus')
+  })
+  await on({ fake: { loadNeverResolves: true } }, async page => {
+    await headline(page, LAB)
+    await page.locator('#replay').click()
+    assert.equal(await page.locator('.ahead, .beam').count(), 0, 'at once with reduced motion')
+    await page.locator('#flipped .story .stamp').waitFor()
+  })
+}
+
+scenarios['stealth duel: a new flip of your own story shows its coordinates and its text'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('#own-text').fill('Tom had a dog')
+    await button(page, 'Run').click()
+    await page.locator('#first .story', { hasText: 'Tom' }).waitFor()
+    assert.equal(await page.locator('#flipped .story').count(), 0, 'no flip of this story yet')
+    assert.equal(await page.locator('#replay').isDisabled(), true)
+    await page.locator('#flip').click()
+    await page.locator('#flip-result', { hasText: 'comparisons' }).waitFor()
+    assert.match(await page.locator('#flipped').innerText(), /tensor 38 · L3 · byte 937961 · mask 0x40/)
+    assert.match(await page.locator('#duel-badge').textContent(), /IDENTICAL TEXT · \d+\/\d+ TOKENS/)
+    assert.equal(await page.locator('#replay').isEnabled(), true)
+  })
+}
+
+scenarios['stealth duel: a flip of your forked version says it is compared with that version'] = async () => {
+  await on({}, async page => {
+    await toPlay(page)
+    await page.locator('.story button.word', { hasText: 'park' }).click()
+    await page.locator('button.choice').first().click()
+    await page.locator('#fork').waitFor()
+    await page.locator('#flip').click()
+    await page.locator('#flip-result', { hasText: 'comparisons' }).waitFor()
+    assert.match(await page.locator('#flipped .coords').textContent(), /in a copy of ⑂ your version/)
+    assert.match(await page.locator('#matrix').innerText(), /⑂ your version/)
+    assert.equal(await page.locator('#first .stamp').count(), 0)
   })
 }
 
@@ -1259,9 +1402,16 @@ scenarios['fault lab: one press flips a bit, finds it, and stamps the word and t
     await page.locator('#flip').click()
     await page.locator('#flip-result', { hasText: 'Found in 10 comparisons.' }).waitFor()
     const result = await page.locator('#flip-result').innerText()
-    for (const line of ['Same words. Different AI.', "First word affected: 'park', layer 4 of 5.", 'tensor 38', 'byte 937961', 'XOR mask 0x40', 'layer 4 of 5']) assert.ok(result.includes(line), `missing: ${line} in ${result}`)
-    assert.equal((await page.locator('.story .word.stamp').textContent()).trim(), 'park')
-    assert.deepEqual(await page.locator('#matrix .cell.stamp dt').allTextContents(), ['L3'])
+    for (const line of ['Same words. Different AI.', "First word affected: 'park', layer 4 of 5.", 'Found in 10 comparisons.']) assert.ok(result.includes(line), `missing: ${line} in ${result}`)
+    const card = await page.locator('#flipped').innerText()
+    for (const coord of ['tensor 38', 'byte 937961', 'mask 0x40', 'layer 4 of 5']) assert.ok(card.includes(coord), `missing: ${coord} in ${card}`)
+    assert.equal((await page.locator('#flipped .story .stamp').textContent()).trim(), 'park')
+    assert.equal(await page.locator('#first .stamp').count(), 0, 'the honest story is never stamped')
+    assert.deepEqual(await page.locator('#flip-matrix .cell.stamp dt').allTextContents(), ['L3'])
+    assert.match(await page.locator('#flip-matrix .cell.stamp').innerText(), /DIVERGED[\s\S]*was [0-9a-f]{8}/)
+    assert.deepEqual(await page.locator('#flip-matrix .cell').evaluateAll(all => all.map(c => c.classList.contains('match') ? '=' : c.classList.contains('stamp') ? 'x' : '-')), ['=', '=', '=', 'x', '-', '-'])
+    assert.match(await page.locator('#duel-badge').textContent(), /IDENTICAL TEXT · 77\/77 TOKENS/)
+    assert.match(await page.locator('#flipped').innerText(), /tensor 38 · L3 · byte 937961 · mask 0x40/)
     assert.match(await announced(page), /Same words\. Different AI\./)
     assert.equal(await focused(page), 'flip-title')
     assert.equal(await page.locator('#flip-result').evaluate(e => e.classList.contains('lie')), true)
@@ -1278,9 +1428,9 @@ scenarios['fault lab: the search reads the real probes over the words before the
     await toPlay(page)
     await page.locator('#flip').click()
     await page.locator('.story .beam').first().waitFor()
-    assert.equal(await page.locator('.story .word.stamp').count(), 0, 'stamped after the beam')
+    assert.equal(await page.locator('#flipped .stamp').count(), 0, 'stamped after the beam')
     const started = Date.now()
-    await page.locator('.story .word.stamp').waitFor()
+    await page.locator('#flipped .story .stamp').waitFor()
     assert.ok(Date.now() - started >= DEMO.verdict.probes.length * 250 - 600)
     assert.equal(await page.locator('.beam, .dimmed').count(), 0)
     assert.match(await page.locator('.stamp:not(.badge)').first().evaluate(e => getComputedStyle(e, '::after').filter), /bs-stamp-ink/, 'the ink edge')
@@ -1288,7 +1438,7 @@ scenarios['fault lab: the search reads the real probes over the words before the
   await on({}, async page => {
     await toPlay(page)
     await page.locator('#flip').click()
-    await page.locator('.story .word.stamp').waitFor()
+    await page.locator('#flipped .story .stamp').waitFor()
     assert.equal(await page.locator('.stamp:not(.badge)').first().evaluate(e => getComputedStyle(e, '::after').filter), 'none', 'still with reduced motion')
   })
 }
@@ -1336,10 +1486,10 @@ scenarios['the three tabs: the evals load nothing heavy until opened, and leavin
 scenarios['a shared link opens the verifier without the lab\'s controls or badge'] = async () => {
   await on({ hash: link() }, async page => {
     await headline(page, 'Is this AI honest?')
-    for (const chrome of ['nav.tabs', '.badge', '#simd', '#label']) assert.equal(await page.locator(chrome).isVisible(), false, chrome)
+    for (const chrome of ['nav.tabs', '.badge', '#simd', '#label', '#simd-note', '#how-it-works']) assert.equal(await page.locator(chrome).isVisible(), false, chrome)
     assert.equal(await page.locator('.brand').isVisible(), true)
     await button(page, 'Honest').click()
-    await button(page, 'Dare someone back').click()
+    await button(page, MAKE_OWN).click()
     assert.equal(await page.locator('nav.tabs').isVisible(), true)
   })
 }
@@ -1455,7 +1605,7 @@ scenarios['mount(root, deps) returns the app and uses the client it is given'] =
     return { after: app.state, made: made.length, stories: document.querySelectorAll('main .story').length, before }
   }, new URL('js/app.js', server.url).href)
   await context.close()
-  assert.deepEqual(result, { before: 'play', after: 'play', made: 1, stories: 1 })
+  assert.deepEqual(result, { before: 'play', after: 'play', made: 1, stories: 2 })
 }
 
 scenarios['receipts drawer: hidden without evals.js, mounted once when it exists'] = async () => {
@@ -1530,7 +1680,7 @@ async function tour(options, visit) {
     await page.locator('#flip').click()
     await page.locator('#flip-result', { hasText: 'comparisons' }).waitFor()
     await visit('1-lab-flip', page)
-    await button(page, 'Hide one lie').click()
+    await button(page, FLIPPED_RECEIPT).click()
     await linked(page)
     await visit('1-lab-link', page)
     await toGuessTab(page)
@@ -1552,10 +1702,10 @@ async function tour(options, visit) {
   await on({ ...options, hash: link() }, async page => {
     await button(page, 'Honest').click()
     await visit('7-verdict-honest', page)
-    await button(page, 'Dare someone back').click()
-    await button(page, 'Send it honest').click()
+    await button(page, MAKE_OWN).click()
+    await button(page, HONEST_RECEIPT).click()
     await linked(page)
-    await visit('4-dare-link', page)
+    await visit('4-receipt-link', page)
   })
   await on({ ...options, hash: link({ kind: 'fork' }), fake: { checkTokens: 400, checkDelay: 50 } }, async page => {
     await visit('5-landing-short', page)
@@ -1724,7 +1874,7 @@ const only = args.find(a => a.startsWith('--only='))?.slice(7)
 // run only in full (script/test, CI, or without --fast).
 const FULL_ONLY = ['the latest model choice wins', 'cancelling a check does not leave', 'pressing a size button', 'a new story beats a fork', 'location line', 'beam plays',
   'search reads the real probes', 'a late result never pulls', 'leaving while the page looks', 'takes 16 swapped words', 'nothing queues unseen', 'a cached model reloads',
-  'a screen that was still starting', 'the right card is the liar']
+  'a screen that was still starting', 'the right card is the liar', 'replay streams']
 const queue = Object.entries(scenarios).filter(([name]) => only ? name.includes(only) : !(FAST && FULL_ONLY.some(part => name.includes(part)))), failed = []
 // The timing test needs a quiet machine; everything else runs a few at a time.
 const quiet = queue.filter(([name]) => name.includes('slow phone') || name.includes('beam plays')), busy = queue.filter(entry => !quiet.includes(entry))

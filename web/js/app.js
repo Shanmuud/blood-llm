@@ -7,7 +7,19 @@ const LIVE = 'Re-run live in your tab ✓'
 const RECORDED = 'Recorded round'
 const LAB = 'X-ray every token. Flip one bit.'
 const QUESTION = 'One of these AIs was tampered with. Tap the liar.'
-const SEND = 'Send this to a friend. Can they tell?'
+// A story leaves the lab as a receipt URL that any other browser can check (RIS-32).
+const RECEIPT_SCREEN = 'Make a verifiable receipt URL.'
+const MAKE_OWN = 'Make your own receipt'
+const HONEST_RECEIPT = 'Copy honest receipt (#r=)'
+const FLIPPED_RECEIPT = 'Copy flipped receipt (#r=)'
+const RECEIPT_NOTE = 'Copy a self-contained #r= URL holding the prompt, the seed and 4 bytes of every layer hash. Open it in Safari, Firefox or on your phone: that browser re-runs the model and checks it gets the exact same bits.'
+const COPIED = 'Receipt URL copied.'
+const LEDE = 'An entire language model runs bit-for-bit identically inside your browser tab — no server. Flip a single bit in its weights and the story can read word for word the same, while a chained SHA-256 fingerprint of every transformer layer lets binary search catch the exact word and layer that diverged.'
+const STEPS = [
+  ['01 RUN IN YOUR TAB', 'Freestanding Blood WASM runs the model here with fixed-order maths: 0 FMAs, 0 libm, 0 imports.'],
+  ['02 FLIP 1 WEIGHT BIT', 'XOR one bit of one weight in memory. The words often stay identical, while the layer hashes split.'],
+  ['03 CATCH IT BY HASH', 'Binary search across the per-layer SHA-256 chain finds the first affected word and layer in about 10 comparisons.'],
+]
 const PRESETS = [['Story', 'Once upon a time'], ['Adventure', 'Tom went into the forest and'], ['Question', 'Lily asked her mom, "Why is the sky']]
 // gzip -9 of the committed engine files, in KB. tests/verify_ui.mjs measures them again.
 const GZIPPED_KB = { aedfe73d: '63.7', '025d550b': '63.4' }
@@ -16,9 +28,9 @@ const OTHER_BUILDS = 'The two builds wrote different numbers here.'
 const OFF = "This browser can't run the live parts, so this round stays recorded."
 const NO_ROUND = "The recorded round didn't load."
 const TAPPABLE = 'Ready. Tap a word to change the story.'
-const SENDABLE = 'Ready. Choose how to send your story.'
+const SENDABLE = 'Ready. Choose which receipt URL to make.'
 const TO_START = 'Back to the start'
-const FULL = `A link can carry ${LIMITS.forks} swapped words. Pick an earlier word, or dare a friend with this one.`
+const FULL = `A link can carry ${LIMITS.forks} swapped words. Pick an earlier word, or make a receipt URL for this one.`
 const STARTING = 'Starting the model…'
 const HONEST = 'Honest. Your tab got the same numbers at every step.'
 const NEUTRAL = 'Something went wrong here. Try again.'
@@ -150,6 +162,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (owned.size) cancel()
     const mine = ++turn, moving = painted && focus, take = moving && stillWaiting(main) // asked before the screen goes
     app.state = state
+    if (state !== 'play') scene = REST // a replay belongs to the lab
     root.body.dataset.state = state
     if (root.body.dataset.tab !== 'evals') setTab(state === 'guess' || state === 'reveal' ? 'guess' : 'lab')
     const heading = el('h1', { id: 'headline', tabindex: '-1' }, icon && el('span', { class: 'icon', 'aria-hidden': 'true', text: icon }), title)
@@ -386,52 +399,219 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     else beam(0)
   }
 
-  // ---- 3. the lab: the story, its words, its hashes, and the fault injected into it ----------------------------
+  // ---- 3. the lab: the honest engine beside the 1-bit flipped one, their hashes, and the controls below ----------
   let play = null, draft = '', seedDraft = '', tempDraft = '0.8'
-  let picked = null // { which: 'story' | 'fork' | 'lie', step } shown in the hash matrix
+  let picked = null // { which: 'story' | 'fork', step }: the token whose hashes both cards show
 
   const liveRound = () => {
     const { text, seed, temp_centi, n_gen } = demo.recipe
     return { story: live.story, text, seed, temp_centi, n_gen, modelId: demo.model_id, fork: null, flip: null }
   }
   const current = () => play && (play.fork ?? play.story)
+  const idsOf = receipt => [...receipt.prompt_ids, ...receipt.gen_ids]
+  const reduced = () => view.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-  /** The hashes to show: the recording until the takeover, then the run that was asked for. */
+  /** The hashes of one honest story: the recording until the takeover, then the run that was asked for. */
   function traceOf(which) {
     if (!play) return { links: fromBase64url(demo.honest.links), layers: demo.layers, final: demo.honest.final, words: demo.words }
-    const lie = which === 'lie' && play.flip
-    const source = lie ? play.flip.source : which === 'fork' && play.fork ? play.fork : play.story
-    const { links, layers, final } = (lie ? play.flip.lied : source).receipt
-    return { links: compactLinks(links, layers, 1), layers, final, words: source.words, honest: lie && compactLinks(source.receipt.links, layers, 1) }
+    const source = which === 'fork' && play.fork ? play.fork : play.story
+    const { links, layers, final } = source.receipt
+    return { links: compactLinks(links, layers, 1), layers, final, words: source.words }
   }
 
-  /** L0 to L{n-1} and OUT for one token: the first 4 bytes of each SHA-256. probe: the link the search is reading. */
-  function renderMatrix(probe) {
+  // ---- the stealth duel: what the two cards compare, and the scene being played over them ------------------------
+  let recordedDuel = null
+  /** The flip on screen, or the recorded one while the honest card shows the recorded story. null: nothing flipped. */
+  function comparison() {
+    const found = play?.flip
+    if (found) {
+      const { layers } = found.lied.receipt
+      const side = (made, words) => ({ links: compactLinks(made.receipt.links, layers, 1), final: made.receipt.final, ids: idsOf(made.receipt), words })
+      return found.duel ??= {
+        key: found, layers, which: found.source === play.fork ? 'fork' : 'story', spec: found.spec, verdict: found.verdict,
+        width: found.link?.detail ? layers + 1 : 1, // links per token in the search's probes
+        honest: side(found.source, found.source.words), flipped: side(found.lied, found.lied.words ?? found.source.words),
+      }
+    }
+    if (play && (play.flipping || play.fork || play.story.receipt.final !== demo.honest.final)) return null
+    const side = ({ links, final, gen_ids }) => ({ links: fromBase64url(links), final, ids: [...demo.recipe.prompt_ids, ...gen_ids], words: demo.words })
+    return recordedDuel ??= { key: 'recorded', recorded: true, layers: demo.layers, which: 'story', spec: demo.tamper_spec, verdict: demo.verdict,
+      width: demo.layers + 1, honest: side(demo.honest), flipped: side(demo.liar) }
+  }
+  const finished = duel => duel.recorded || duel.key.done
+  const accuses = duel => duel.verdict.code === 'tamper_detected'
+
+  // A replay or a search being played: written, how many tokens both stories show so far; probe, the probe being read.
+  const REST = { key: null, written: null, probe: null, replay: false }
+  let scene = REST, replays = 0
+  const atRest = () => scene.written === null && scene.probe === null
+  function stopScene() {
+    replays++
+    if (atRest()) return
+    scene = REST
+    renderDuel()
+  }
+
+  /** The token both cards show: the one being written, the one tapped, the first one affected, or the last one. */
+  function shownStep(duel, steps) {
+    if (scene.written !== null) return Math.max(scene.written - 1, 0)
+    if (picked) return picked.step
+    if (duel && finished(duel) && accuses(duel) && duel.verdict.step !== null) return duel.verdict.step
+    return steps - 1
+  }
+  /** The link the search is reading, counted in L0 … OUT links (a short link's probes are whole tokens). */
+  const probeLink = duel => {
+    const { mid } = duel.verdict.probes[scene.probe]
+    return duel.width > 1 ? mid : mid * (duel.layers + 1) + duel.layers
+  }
+
+  /** L0 to L{n-1} and OUT for one token on both cards: the first 4 bytes of each SHA-256. */
+  function renderMatrices() {
     const box = byId('matrix')
     if (!box) return
-    const trace = traceOf(picked?.which ?? (play?.fork ? 'fork' : 'story')), width = trace.layers + 1, steps = trace.links.length / 4 / width
-    const step = Math.min(probe === undefined ? picked?.step ?? steps - 1 : Math.floor(probe / width), steps - 1)
-    const flip = picked?.which === 'lie' && play?.flip?.done ? play.flip : null
-    const stamped = flip && flip.verdict.code === 'tamper_detected' && flip.verdict.step === step ? flip.verdict.layer : null
+    const duel = comparison()
+    const which = picked?.which ?? duel?.which ?? (play?.fork ? 'fork' : 'story')
+    const trace = picked || !duel ? traceOf(which) : { ...duel.honest, layers: duel.layers }
+    const width = trace.layers + 1, steps = trace.links.length / 4 / width
+    const probe = duel && scene.probe !== null ? probeLink(duel) : null
+    const step = Math.min(probe !== null ? Math.floor(probe / width) : shownStep(duel, steps), steps - 1)
     const at = (links, k) => hex(links.subarray((step * width + k) * 4, (step * width + k + 1) * 4))
-    const cells = Array.from({ length: width }, (_, k) => el('div', { class: `cell${k === stamped ? ' stamp' : ''}${probe !== undefined && k === probe % width ? ' beam-mid' : ''}` },
-      el('dt', { text: k === trace.layers ? 'OUT' : `L${k}` }),
-      el('dd', { text: at(trace.links, k) }, k === stamped && trace.honest && at(trace.honest, k) !== at(trace.links, k) && el('small', { text: `was ${at(trace.honest, k)}` }))))
     const word = wordAt(trace.words, step)
     box.replaceChildren(
-      el('h2', { text: 'Layer SHA-256' }),
-      el('p', { class: 'muted', text: `Token ${step + 1} of ${steps}${word ? `: '${word}'` : ''}${trace.honest ? ' · flipped run' : ''}` }),
-      el('dl', { class: 'hashes' }, ...cells),
+      el('h3', { text: 'Layer SHA-256' }),
+      el('p', { class: 'muted', text: `Token ${step + 1} of ${steps}${word ? `: '${word}'` : ''}${which === 'fork' && play?.fork ? ' · ⑂ your version' : ''}` }),
+      el('dl', { class: 'hashes' }, ...Array.from({ length: width }, (_, k) => el('div', { class: `cell${probe !== null && k === probe % width ? ' beam-mid' : ''}` },
+        el('dt', { text: k === trace.layers ? 'OUT' : `L${k}` }), el('dd', { text: at(trace.links, k) })))),
       el('p', { class: 'muted', text: 'FINAL SHA-256' }),
       el('code', { class: 'final', text: trace.final }),
     )
+    renderFlipMatrix(duel, step, probe)
   }
 
-  function pick(which, step, node) {
+  /** The flipped engine's hashes for the same token, each held against the honest one beside it. The first link that
+   *  differs is stamped only under a tamper_detected verdict, and only once it has been reached. */
+  function renderFlipMatrix(duel, step, probe) {
+    const box = byId('flip-matrix')
+    if (!box) return
+    const width = duel.layers + 1, steps = duel.flipped.links.length / 4 / width, s = Math.min(step, steps - 1)
+    const v = duel.verdict, accused = accuses(duel)
+    const snapped = accused && v.step !== null && v.layer !== null && s === v.step && scene.probe === null && (scene.written !== null || finished(duel))
+    const at = (links, k) => hex(links.subarray((s * width + k) * 4, (s * width + k + 1) * 4))
+    const cells = Array.from({ length: width }, (_, k) => {
+      const mine = at(duel.flipped.links, k), theirs = at(duel.honest.links, k), stamp = snapped && k === v.layer, same = mine === theirs
+      return el('div', { class: `cell ${stamp ? 'stamp' : same ? 'match' : 'diff'}${probe !== null && k === probe % width ? ' beam-mid' : ''}` },
+        el('dt', { text: k === duel.layers ? 'OUT' : `L${k}` }),
+        el('dd', {}, mine, el('small', { text: stamp ? 'DIVERGED' : same ? '✓ same' : '≠ differs' }), stamp && !same && el('small', { text: `was ${theirs}` })))
+    })
+    const word = wordAt(duel.flipped.words, s), split = duel.flipped.final !== duel.honest.final
+    box.className = accused ? 'matrix lie' : 'matrix'
+    box.replaceChildren(
+      el('h3', { text: 'Layer SHA-256' }),
+      el('p', { class: 'muted', text: `Token ${s + 1} of ${steps}${word ? `: '${word}'` : ''}` }),
+      el('dl', { class: 'hashes' }, ...cells),
+      el('p', { class: 'muted', text: `FINAL SHA-256 · ${split ? '≠ split from the honest engine' : '✓ same'}` }),
+      el('code', { class: 'final', text: duel.flipped.final }),
+    )
+  }
+
+  /** Draws the flipped card, the badge and both matrices, and paints the words of both stories, as the scene says. */
+  function renderDuel() {
+    const card = byId('flipped')
+    if (!card) return
+    const duel = comparison()
+    if (scene.key !== (duel?.key ?? null)) scene = REST // a scene belongs to the comparison it was started on
+    const rest = atRest(), badge = byId('duel-badge'), where = byId('duel-where')
+    byId('replay').disabled = !duel || !finished(duel)
+    const head = el('h2', { id: 'flipped-title', text: '1-bit flipped engine' })
+    if (!duel) {
+      const waiting = play?.flipping ? 'The flipped engine is re-running this story…' : 'No bit is flipped in this story yet. Press "Flip a new 1-bit weight".'
+      card.replaceChildren(head, el('p', { class: 'muted', text: waiting }))
+      badge.textContent = where.textContent = ''
+    } else {
+      const { spec, verdict: v } = duel, accused = accuses(duel)
+      const stampAt = accused && rest && finished(duel) && v.step !== null ? v.step : null
+      const words = story(duel.flipped.words, { render: (word, body) => el('span', {
+        'data-start': word.start, class: stampAt !== null && word.start <= stampAt && stampAt < word.end ? 'stamp' : undefined, text: body }) })
+      const mask = spec.flip.toString(16).padStart(2, '0')
+      card.replaceChildren(head,
+        el('p', { class: 'coords', text: `1 bit XORed in memory: tensor ${spec.tensor} · L${spec.layer} · byte ${spec.at} · mask 0x${mask} (layer ${spec.layer + 1} of ${duel.layers})${duel.recorded ? ', recorded round' : duel.which === 'fork' ? ', in a copy of ⑂ your version' : ''}` }),
+        words, el('div', { id: 'flip-matrix', class: 'matrix', role: 'group', 'aria-label': 'Layer hashes, flipped engine' }))
+      const total = duel.honest.ids.length, same = duel.honest.ids.filter((id, i) => id === duel.flipped.ids[i]).length
+      badge.textContent = same === total && duel.flipped.ids.length === total ? `IDENTICAL TEXT · ${total}/${total} TOKENS` : `TEXT DIVERGED · ${same}/${total} TOKENS MATCH`
+      where.textContent = duel.recorded && rest && accused
+        ? `Recorded round · ${whereLine(v, duel.flipped.words, duel.layers).replace(/\.$/, '')}${v.comparisons ? ` · Found in ${v.comparisons} comparisons.` : ''}` : ''
+    }
+    renderMatrices()
+    paintDuel(duel)
+  }
+
+  /** Writes, beams and dims the words of both stories. */
+  function paintDuel(duel) {
+    for (const node of main.querySelectorAll('.story .ahead, .story .beam, .story .dimmed')) node.classList.remove('ahead', 'beam', 'beam-mid', 'dimmed')
+    if (!duel || atRest()) return
+    const probe = scene.probe === null ? null : duel.verdict.probes[scene.probe]
+    const stories = [[main.querySelector(duel.which === 'fork' ? '#fork .story' : '#first .story'), duel.honest.words], [main.querySelector('#flipped .story'), duel.flipped.words]]
+    for (const [node, words] of stories) {
+      if (!node) continue
+      const spans = wordNodes(node, words)
+      paintProbe(spans, probe, duel.width)
+      if (scene.written !== null) for (const span of spans) span.node.classList.toggle('ahead', span.start >= scene.written)
+    }
+  }
+
+  /** Plays the comparison again: both stories written token by token in lockstep, the first diverged layer snapping
+   *  as its token is written, then the search's own probes. All at once with reduced motion. */
+  function replay() {
+    const duel = comparison()
+    if (!duel || !finished(duel)) return
+    stopScene()
+    closeChoices(byId('replay'))
+    if (root.activeElement === root.body) byId('replay').focus() // WebKit drops focus to the body when a button is pressed
+    picked = null
+    const mine = replays, v = duel.verdict, steps = duel.honest.ids.length, accused = accuses(duel)
+    const done = () => {
+      scene = REST
+      renderDuel()
+      const sameWords = textOf(duel.flipped.words) === textOf(duel.honest.words)
+      const lines = accused ? [whereLine(v, duel.flipped.words, duel.layers), ...(v.comparisons ? [`Found in ${v.comparisons} comparisons.`] : [])] : []
+      announce([headlineFor(v, { words: duel.flipped.words, sameWords }), ...lines].join(' '))
+    }
+    // Still the replay the visitor asked for, on the screen it was asked on?
+    const still = () => {
+      if (mine !== replays || scene.key !== duel.key) return false
+      if (byId('flipped')) return true
+      scene = REST
+      return false
+    }
+    const write = n => {
+      if (!still()) return
+      scene = { ...scene, written: n }
+      renderDuel()
+      if (n < steps) view.setTimeout(write, accused && n - 1 === v.step ? 900 : 45, n + 1)
+      else if (accused && v.probes.length) probe(0)
+      else done()
+    }
+    const probe = i => {
+      if (!still()) return
+      if (i === v.probes.length) return done()
+      scene = { ...scene, written: null, probe: i }
+      renderDuel()
+      view.setTimeout(probe, 250, i + 1)
+    }
+    if (reduced()) return done()
+    scene = { key: duel.key, written: 0, probe: null, replay: true }
+    write(1)
+  }
+
+  /** Shows one token's hashes on both cards. A word that holds the first affected token shows that token. */
+  function pick(which, word, node) {
     for (const other of main.querySelectorAll('.word[data-picked]')) delete other.dataset.picked
     node.dataset.picked = ''
-    picked = { which, step }
-    renderMatrix()
+    const duel = comparison(), v = duel?.verdict
+    const onIt = duel && finished(duel) && accuses(duel) && duel.which === which && v.step !== null && word.start <= v.step && v.step < word.end
+    picked = { which, step: onIt ? v.step : word.start }
+    if (scene.replay) stopScene()
+    renderDuel()
   }
 
   /** Drops the screen's running job before a new one: its lines are cleared and its result will be ignored. */
@@ -444,6 +624,10 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     for (const line of [...main.querySelectorAll('#own-status, #model-status, #flip-status, #dare-status, #stream'), byId('simd-status')]) line.replaceChildren()
     for (const b of main.querySelectorAll('.pair button')) b.disabled = false
     byId('matrix')?.classList.remove('pulsing')
+    if (play?.flipping) { // the flip on its way is dropped with it
+      play.flipping = false
+      renderDuel()
+    }
   }
   /** Returns a test for "is this still the job the visitor is waiting for, on this screen?". */
   const latestJob = () => {
@@ -471,7 +655,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const knobs = el('div', { class: 'knobs' },
       el('div', {}, el('label', { for: 'seed', text: 'Seed' }), field('seed', seedDraft, value => { seedDraft = value }, { inputmode: 'numeric', placeholder: 'random' })),
       el('div', {}, el('label', { for: 'temp', text: 'Temperature' }), field('temp', tempDraft, value => { tempDraft = value }, { inputmode: 'decimal', placeholder: '0.8' })))
-    return el('section', { class: 'panel' }, form, presets, knobs, ownStatus, el('p', { id: 'stream' }))
+    return el('section', { class: 'panel', id: 'controls' }, el('h2', { text: 'Prompt, model and sampling' }), form, presets, knobs, ownStatus, el('p', { id: 'stream' }))
   }
 
   function modelRow() {
@@ -497,36 +681,46 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const off = !play && live.status === 'off'
     const recorded = { words: demo.words, receipt: { prompt_ids: demo.recipe.prompt_ids } }
 
-    const first = el('section', { class: 'panel', id: 'first' }, el('h2', { text: play?.fork ? 'First story' : 'Story' }))
-    first.append(tappable(play?.story ?? recorded, first, null, 'story'))
-    const timelines = el('div', { class: 'timelines' }, first)
+    // What this is, in three steps, above the duel that shows it.
+    const hero = el('div', { class: 'hero' }, el('p', { class: 'lede', text: LEDE }),
+      el('ol', { class: 'steps' }, ...STEPS.map(([name, text]) => el('li', {}, el('strong', { text: name }), ' ', el('span', { text })))))
+
+    const first = el('section', { class: 'panel duel-card honest', id: 'first', 'aria-labelledby': 'first-title' },
+      el('h2', { id: 'first-title', text: 'Honest engine' }),
+      el('p', { class: 'muted', text: 'Unmodified model weights. Tap any underlined word to inspect its top-8 alternatives and fork the story there.' }))
+    first.append(tappable(play?.story ?? recorded, first, null, 'story'), el('div', { id: 'matrix', class: 'matrix', role: 'group', 'aria-label': 'Layer hashes, honest engine' }))
+    const flipped = el('section', { class: 'panel duel-card flipped', id: 'flipped', 'aria-labelledby': 'flipped-title' })
+    const flipResult = el('div', { id: 'flip-result' })
+    const bar = el('div', { class: 'duel-bar' },
+      el('div', { class: 'actions' },
+        el('button', { type: 'button', id: 'replay', class: 'crimson', text: 'Replay stealth corruption', onclick: () => replay() }),
+        el('button', { type: 'button', id: 'flip', disabled: !play, text: 'Flip a new 1-bit weight', onclick: event => flip(event.currentTarget) })),
+      el('div', { class: 'duel-status' }, el('p', { id: 'duel-badge', class: 'chip' }), el('p', { id: 'duel-where' })),
+      el('p', { id: 'flip-status' }),
+      flipResult)
+    const duel = el('section', { id: 'duel', class: 'duel', 'aria-label': 'The honest engine and the 1-bit flipped engine, side by side' },
+      bar, el('div', { class: 'duel-cards' }, first, flipped))
     if (play?.fork) {
       const second = el('section', { class: 'panel', id: 'fork' },
         el('h2', { id: 'fork-title', class: 'fork-title', tabindex: '-1', text: '⑂ Your version' }),
-        el('p', { class: 'muted', text: 'New words are blue and underlined.' }))
+        el('p', { class: 'muted', text: 'New words are blue and underlined. The honest engine above keeps the first story.' }))
       second.append(tappable(play.fork, second, play.story.receipt.prompt_ids.length + play.fork.receipt.forks[0][0], 'fork'))
-      timelines.append(second)
+      duel.append(second)
     }
-    const left = el('div', { class: 'col' }, promptPanel(off), !off && manifest && el('div', {}, ...modelRow()), timelines,
-      play && el('p', { class: 'muted', text: 'Tap a word to see what else the model weighed, then fork the story there.' }))
 
-    const flipResult = el('div', { id: 'flip-result' })
-    const right = el('div', { class: 'col' },
-      el('section', { class: 'panel', id: 'matrix', 'aria-label': 'Layer hashes' }),
-      !off && el('section', { class: 'panel' },
-        el('h2', { text: '1-bit fault lab' }),
-        el('p', { class: 'muted', text: 'Flip one bit of one weight. Your tab re-runs the story and searches the hashes for it.' }),
-        el('div', { class: 'actions' }, el('button', { type: 'button', id: 'flip', class: 'primary', disabled: !play, text: 'Inject 1-bit weight flip', onclick: event => flip(event.currentTarget) })),
-        el('p', { id: 'flip-status' }),
-        flipResult),
-      !off && el('section', { class: 'panel', id: 'dare' }, el('h2', { text: 'Dare a friend' }), el('p', { class: 'muted', text: SEND }), ...darePanel(current())),
-    )
+    const controls = promptPanel(off)
+    if (!off && manifest) controls.append(el('h3', { text: 'Model' }), ...modelRow())
+    const receipts = !off && el('section', { class: 'panel', id: 'dare' }, el('h2', { text: 'Verifiable receipt URL' }), el('p', { class: 'muted', text: RECEIPT_NOTE }), ...darePanel(current()))
+    const lower = el('div', { class: 'lower' }, controls, receipts)
 
-    const shown = show('play', LAB, [el('div', { class: 'workbench' }, left, right)], { focus })
-    renderMatrix()
+    const shown = show('play', LAB, [hero, duel, lower], { focus })
+    // The first paint is the honest story, so it can be tapped at once; the flipped card follows a frame later.
+    const nextFrame = () => new Promise(ok => view.requestAnimationFrame(() => view.setTimeout(ok)))
+    if (defer) nextFrame().then(() => { if (shown()) renderDuel() })
+    else renderDuel()
     if (play?.flip?.done) fillFlip(play.flip, flipResult)
     if (!play && !off) {
-      const begin = defer ? new Promise(ok => view.requestAnimationFrame(() => view.setTimeout(ok))).then(takeover) : takeover()
+      const begin = defer ? nextFrame().then(takeover) : takeover()
       begin.then(() => {
         if (!shown() || play || live.status === 'pending') return
         const redrawn = () => playScreen({ focus: false })
@@ -539,17 +733,16 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
 
   /** The story with every answer word as a button. forkAt: where this version left the first one, or null. */
   function tappable(source, section, forkAt, which) {
-    const promptLen = source.receipt.prompt_ids.length, flipped = play?.flip?.done && play.flip.source === source && play.flip.verdict.code === 'tamper_detected' ? play.flip.verdict.step : null
+    const promptLen = source.receipt.prompt_ids.length
     return story(source.words, {
       cls: 'story tappable',
       render: (word, body) => {
         const tone = forkAt === null ? '' : word.start < forkAt ? 'shared' : word.start === forkAt ? 'new first-new' : 'new'
         if (word.start < promptLen) return el('span', { 'data-start': word.start, class: tone, text: body })
-        const stamp = flipped !== null && word.start <= flipped && flipped < word.end ? 'stamp' : ''
-        return el('button', { type: 'button', class: ['word', tone, stamp].filter(Boolean).join(' '), 'data-start': word.start, 'aria-expanded': play ? 'false' : undefined, text: body,
-          'data-picked': picked?.which === which && picked.step === word.start,
+        return el('button', { type: 'button', class: ['word', tone].filter(Boolean).join(' '), 'data-start': word.start, 'aria-expanded': play ? 'false' : undefined, text: body,
+          'data-picked': picked?.which === which && word.start <= picked.step && picked.step < word.end,
           onclick: event => {
-            pick(which, word.start, event.currentTarget)
+            pick(which, word, event.currentTarget)
             if (play) openChoices(source, word, event.currentTarget, section)
           } })
       },
@@ -575,7 +768,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     closeChoices(origin)
     origin.setAttribute('aria-expanded', 'true')
     const box = el('div', { id: 'choices', class: 'choices panel', role: 'group', 'aria-label': `Other words for ${name}` }, el('p', { text: `Finding other words for '${name}'…` }))
-    section.append(box)
+    section.querySelector('.story').after(box) // right under the words, above the hashes
     // Never queue behind a story on its way: it would be a silent wait, and its answer would be about the old story.
     if (writing) {
       const wait = 'Your new story is on its way. Wait for it, or cancel it first.'
@@ -716,14 +909,16 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     closeChoices(origin)
     supersede()
     play.flip = null
-    if (picked?.which === 'lie') picked = null
-    for (const node of main.querySelectorAll('.story .stamp')) node.classList.remove('stamp')
+    play.flipping = true // the flipped card waits for this run, not the recorded one
     const status = byId('flip-status'), result = byId('flip-result'), latest = latestJob()
     result.replaceChildren()
     result.className = ''
-    renderMatrix()
+    renderDuel()
     if (!sized && await absent(modelFor(id))) {
-      if (latest()) needsClick(status, id, () => flip(origin, true), origin)
+      if (!latest()) return
+      play.flipping = false
+      renderDuel()
+      needsClick(status, id, () => flip(origin, true), origin)
       return
     }
     if (!latest()) return
@@ -740,6 +935,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
         return { made, judged: await engine.check(fragment) }
       }))
       if (!latest()) return
+      play.flipping = false
       play.flip = { ...judged, source, spec: made.tamper_spec, lied: made.story, done: false }
       record(made.story)
       const waiting = stillWaiting(status, origin)
@@ -747,9 +943,11 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       const title = el('h3', { id: 'flip-title', tabindex: '-1', text: 'Searching the hashes…' })
       result.replaceChildren(title)
       if (waiting) title.focus()
-      search(play.flip, result)
+      search(play.flip)
     } catch (error) {
       if (!latest()) return
+      play.flipping = false
+      renderDuel()
       const waiting = stillWaiting(status, origin)
       status.textContent = problem(error)
       announce(problem(error))
@@ -760,35 +958,33 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
   }
 
-  /** Plays the check's own probes over the words and the hashes, then stamps what it found. */
-  function search(found, result) {
-    const { verdict, link, source } = found, width = link?.detail ? link.layers + 1 : 1
-    const spans = wordNodes(main.querySelector(source === play.fork ? '#fork .story' : '#first .story'), source.words)
-    const still = () => play?.flip === found && result.isConnected
+  /** Plays the check's own probes over both stories and both matrices, then stamps what it found. */
+  function search(found) {
+    const { verdict } = found
     function finish() {
       found.done = true
-      paintProbe(spans, null)
-      if (verdict.code === 'tamper_detected') {
-        for (const { node, start, end } of spans) if (start <= verdict.step && verdict.step < end) node.classList.add('stamp')
-      }
-      picked = { which: 'lie', step: verdict.step ?? undefined }
-      renderMatrix()
-      announce(fillFlip(found, result))
+      scene = REST
+      picked = null
+      renderDuel()
+      const result = byId('flip-result')
+      if (result) announce(fillFlip(found, result))
     }
     function beam(i) {
-      if (!still()) return
+      if (play?.flip !== found || scene.key !== found) return
+      // Left the lab: the answer is already known, so it is shown whole on the way back.
+      if (!byId('flipped')) { found.done = true; scene = REST; return }
       if (i === verdict.probes.length) return finish()
-      paintProbe(spans, verdict.probes[i], width)
-      picked = { which: 'lie' }
-      renderMatrix(link.detail ? verdict.probes[i].mid : verdict.probes[i].mid * (found.lied.receipt.layers + 1) + found.lied.receipt.layers)
+      scene = { key: found, written: null, probe: i, replay: false }
+      renderDuel()
       view.setTimeout(beam, 250, i + 1)
     }
-    if (verdict.code !== 'tamper_detected' || !verdict.probes.length || view.matchMedia('(prefers-reduced-motion: reduce)').matches) finish()
-    else beam(0)
+    if (verdict.code !== 'tamper_detected' || !verdict.probes.length || reduced()) return finish()
+    scene = { key: found, written: null, probe: null, replay: false }
+    beam(0)
   }
 
   /** Writes a finished search into its box, keeping the headline node (focus may be on it). Returns what was said. */
-  function fillFlip({ verdict, claimed, honest, spec, lied, source }, result) {
+  function fillFlip({ verdict, claimed, honest, lied, source }, result) {
     const accused = verdict.code === 'tamper_detected', { layers } = lied.receipt
     const sameWords = !!claimed && !!honest && textOf(claimed.words) === textOf(honest.words)
     const title = headlineFor(verdict, { words: claimed?.words ?? source.words, sameWords })
@@ -803,8 +999,8 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     // The headline is never taken out of the page: whoever is on it stays on it.
     if (heading.parentNode !== result) result.replaceChildren(heading)
     while (heading.nextSibling) heading.nextSibling.remove()
-    result.append(...lines.map(text => el('p', { text })),
-      el('p', { class: 'coords', text: `Flipped: tensor ${spec.tensor}, L${spec.layer} (layer ${spec.layer + 1} of ${layers}), byte ${spec.at}, XOR mask 0x${spec.flip.toString(16).padStart(2, '0')}` }))
+    // Where the bit was flipped is on the flipped engine's card.
+    result.append(...lines.map(text => el('p', { text })))
     return [title, ...lines].join(' ')
   }
 
@@ -859,23 +1055,24 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     }
   }
 
-  // ---- 4. dare ------------------------------------------------------------------------------------------------
+  // ---- 4. receipts: a story as a URL any other browser can check ---------------------------------------------------
   // A screen that arrives late keeps "Back to the start" for a visitor standing on it, so it is not swapped away.
   const onStart = () => root.activeElement?.textContent === TO_START
   const wayBack = toStart => demo && actions(toStart ? button(TO_START, () => guessScreen()) : button('Back to the story', () => playScreen()))
 
-  /** The two ways to send a story. Both choices show the same progress, the same preview and the same kind of link. */
+  /** The two receipts of a story. Both show the same progress, the same box and the same kind of URL: only the URL
+   *  itself says which one it is, and only to a browser that checks it. */
   function darePanel(source) {
     const status = el('p', { id: 'dare-status' }), box = el('div', { id: 'link-box' })
-    const choice = hide => el('button', { type: 'button', disabled: !source, text: hide ? 'Hide one lie' : 'Send it honest',
-      onclick: event => makeLink(source, hide, status, box, event.currentTarget) })
+    const choice = flipped => el('button', { type: 'button', disabled: !source, text: flipped ? FLIPPED_RECEIPT : HONEST_RECEIPT,
+      onclick: event => makeLink(source, flipped, status, box, event.currentTarget) })
     return [el('div', { class: 'pair' }, choice(false), choice(true)), status, box]
   }
 
   function dareScreen(source, { focus = true, toStart = false } = {}) {
     if (!source) {
       const lost = live.status === 'lost' && !demo
-      const shown = show('dare', SEND, [
+      const shown = show('dare', RECEIPT_SCREEN, [
         el('p', { class: 'muted', text: lost ? NO_ROUND : live.status === 'off' ? OFF : STARTING }),
         lost && actions(button('Try again', () => { takeover(); dareScreen() }, 'primary')),
         demo && actions(button(TO_START, () => guessScreen())),
@@ -888,40 +1085,45 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
       })
       return
     }
-    show('dare', SEND, [
-      panel('What your friend will read', story(source.words)),
-      el('section', { class: 'panel', id: 'dare' }, ...darePanel(source)),
+    show('dare', RECEIPT_SCREEN, [
+      panel('The story in this receipt', story(source.words)),
+      el('section', { class: 'panel', id: 'dare' }, el('p', { class: 'muted', text: RECEIPT_NOTE }), ...darePanel(source)),
       wayBack(toStart),
     ], { focus })
   }
 
-  async function makeLink(source, hide, status, box, origin, sized = false) {
+  async function makeLink(source, flipped, status, box, origin, sized = false) {
     closeChoices(origin)
     supersede()
     box.replaceChildren()
     const id = source.receipt.model_id, latest = latestJob()
+    // The flipped receipt is the flip both cards show, when there is one of this story.
+    const shown = flipped && play?.flip?.done && play.flip.source === source ? play.flip.lied : null
     const choices = main.querySelectorAll('.pair button')
     for (const b of choices) b.disabled = true
     if (!sized && await absent(modelFor(id))) {
       if (!latest()) return
       for (const b of choices) b.disabled = false
-      needsClick(status, id, () => makeLink(source, hide, status, box, origin, true), origin)
+      needsClick(status, id, () => makeLink(source, flipped, status, box, origin, true), origin)
       return
     }
     if (!latest()) return
-    const stop = button('Cancel', cancel), progress = progressNote(id, 'Making your link…')
+    const stop = button('Cancel', cancel), progress = progressNote(id, 'Making your receipt URL…')
     settle(status, [progress.note, ' ', stop], stop, origin)
     announce(progress.note.textContent)
     try {
-      const { fragment } = await task(() => withModel(id, async () => engine.link(hide ? (await engine.lie(source)).story : source)))
+      const { fragment } = await task(() => withModel(id, async () => engine.link(flipped ? shown ?? (await engine.lie(source)).story : source)))
       if (!latest()) return
       const waiting = stillWaiting(status, origin, box)
       for (const b of choices) b.disabled = false
       status.replaceChildren()
-      const title = el('h3', { id: 'link-ready', tabindex: '-1', text: 'Your link is ready' })
-      box.replaceChildren(title, ...linkView(fragment))
+      const title = el('h3', { id: 'link-ready', tabindex: '-1', text: 'Your receipt URL is ready' }), made = linkView(fragment)
+      box.replaceChildren(title, ...made.nodes)
       if (waiting) title.focus()
       announce(title.textContent)
+      // The button said "Copy": a browser that allows it gets the URL on its clipboard now.
+      const said = await made.copy(false)
+      if (made.status.isConnected) announce(`${title.textContent}. ${said}`)
     } catch (error) {
       if (!latest()) return
       for (const b of choices) b.disabled = false
@@ -938,10 +1140,16 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     const url = new URL(fragment, view.location.href).href, status = el('p', { id: 'copy-status' })
     const box = el('textarea', { id: 'link', readonly: true, rows: 3 })
     box.value = url
-    const say = text => { status.textContent = text; announce(text) }
-    const copy = () => view.navigator.clipboard.writeText(url).then(() => say('Link copied.'), () => { box.select(); say('The link is selected. Copy it from the box.') })
-    const share = () => view.navigator.share({ title: 'Can you tell?', text: 'Is this AI honest?', url }).catch(() => {})
-    return [el('label', { for: 'link', text: 'Your link' }), box, actions(button('Copy link', copy, 'primary'), view.navigator.share && button('Share…', share)), status]
+    /** pressed: a press on Copy link, which may also select the box when the clipboard says no. */
+    const copy = pressed => (view.navigator.clipboard?.writeText(url) ?? Promise.reject(new Error('no clipboard'))).then(() => COPIED, () => {
+      if (!pressed) return 'Press Copy link to copy it.'
+      box.select()
+      return 'The URL is selected. Copy it from the box.'
+    }).then(text => { status.textContent = text; return text })
+    const share = () => view.navigator.share({ title: 'Verifiable receipt', text: 'Re-run this story in your own tab and compare every layer hash.', url }).catch(() => {})
+    const nodes = [el('label', { for: 'link', text: 'Receipt URL' }), box,
+      actions(button('Copy link', () => copy(true).then(announce), 'primary'), view.navigator.share && button('Share…', share)), status]
+    return { nodes, copy, status }
   }
 
   // ---- landing, checking, verdict ------------------------------------------------------------------------------
@@ -1058,7 +1266,7 @@ export function mount(root, { EngineClient, demoUrl = 'data/recorded-demo.json',
     if (guess && (accused || verified)) lines.push(`You guessed ${(guess === 'Honest') === verified ? 'right' : 'wrong'}.`)
 
     // Not offered when there is nothing to send and no way to make it.
-    const dare = (honest || play || live.status !== 'off') && button('Dare someone back', () => dareScreen(honest ?? play?.story ?? live.story), retry ? '' : 'primary')
+    const dare = (honest || play || live.status !== 'off') && button(MAKE_OWN, () => dareScreen(honest ?? play?.story ?? live.story), retry ? '' : 'primary')
     const shown = words && (accused || verified) && panel('The story in the link', accused && verdict.step !== null ? marked(words, verdict.step) : story(words))
     show('verdict', title, [
       el('div', { id: 'result' }, ...lines.map(text => el('p', { text }))),

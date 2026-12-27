@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://huggingface.co https://*.hf.co; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="X-ray a small language model in your own tab, flip a single bit in it, and watch the hashes find the word it changed.">
+<meta name="description" content="A small language model runs bit-for-bit identically in your browser tab. Flip one bit of its weights: the story can read the same, and per-layer SHA-256 hashes find the word and layer that diverged.">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#090909">
 <title>One Bit Liar</title>
@@ -43,6 +43,7 @@
   <div class="controls">
     <p id="label" class="chip">Recorded round</p>
     <button id="simd" type="button" disabled>SIMD128</button>
+    <p id="simd-note">Toggle <strong>SIMD128</strong> to swap between two compiled WASM engines (aedfe73d vs 025d550b) — speed shifts, final SHA-256 stays bit-identical.</p>
     <p id="simd-status"></p>
   </div>
 </section>
@@ -56,6 +57,32 @@
   <noscript><p>This page needs JavaScript: your browser tab does the checking itself.</p></noscript>
 </main>
 <p id="announce" class="sr-only" aria-live="polite"></p>
+<section id="how-it-works" class="explainer" aria-labelledby="how-heading">
+  <h2 id="how-heading">How it works</h2>
+  <div class="explainer-grid">
+    <article>
+      <h3>01 / Why AI runs normally drift</h3>
+      <p>The same model can write different numbers on different machines. Fused multiply-add (FMA) instructions, the system maths library (libm), the order of a sum, and a sampler built on a modulo (% tot) each move the last bits, and a moved bit can change a word.</p>
+      <p>This engine is freestanding <a href="https://github.com/anomalyco/blood" rel="noreferrer">Blood</a> 0.0.23 compiled to WASM: 63.7 KB gzipped, 0 FMAs, 0 libm, 0 imports, 0 heap allocations per token. CI runs it bit-identically on Linux x86-64, Linux ARM64 (Neoverse-V3), macOS on Apple M1, Chromium, Firefox, WebKit and real Safari 27.2. Real phones are not tested yet.</p>
+    </article>
+    <article>
+      <h3>02 / Catching 1 flipped bit in 10 comparisons</h3>
+      <p>Each token is fingerprinted as a chain, root → L0 → … → L4 → OUT (the logits): every link is the SHA-256 of the link before it and that layer&#39;s output. A flipped bit changes its layer&#39;s link and every link after it.</p>
+      <p>So binary search (the Verde idea) finds the first link that differs: 10 comparisons for the 462 links of the recorded round. Our tests catch 100 of 100 effective flips on the 260K and 15M models. The first word affected can come a few tokens after the flip: the exact token matched 82 of 100 times on 260K and 68 of 100 on 15M.</p>
+    </article>
+    <article>
+      <h3>03 / Declared forks vs hidden lies</h3>
+      <p><strong>A fork you declare is a story. A fork you hide is a lie.</strong> A word you swap in the lab is written into the receipt, and a checker replays it as declared. A word the model did not choose, which the receipt does not declare, is caught.</p>
+      <p>Only the verdict tamper_detected is ever shown as a lie. A damaged link, an engine version this page does not know, a browser that does the maths differently, or a failed self-test never accuses anyone.</p>
+    </article>
+    <article>
+      <h3>04 / What this proves, and what it doesn&#39;t</h3>
+      <p>It proves that this exact model, with these exact weights, produced these exact tokens.</p>
+      <p>It does not audit ChatGPT or any closed API. It does not prove the story is true. It does not prove who wrote or sent it.</p>
+      <p><a href="https://github.com/Shanmuud/blood-llm" rel="noreferrer">Code on GitHub</a> · <a href="https://github.com/Shanmuud/blood-llm/blob/main/PLAN.md" rel="noreferrer">the plan and frozen contracts</a></p>
+    </article>
+  </div>
+</section>
 <details id="receipts-drawer" hidden>
   <summary>More receipts</summary>
   <div id="receipts"></div>
